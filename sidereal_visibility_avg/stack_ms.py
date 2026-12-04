@@ -1,6 +1,6 @@
 from casacore.tables import table, taql
 import numpy as np
-from os import path
+from os import path, cpu_count
 import sys
 import psutil
 from scipy.ndimage import gaussian_filter1d
@@ -8,18 +8,19 @@ import gc
 from time import sleep
 
 from .utils.arrays_and_lists import find_closest_index_list, add_axis
-from .utils.mapping import read_mapping, swap_cross_pols
+from .utils.mapping import read_mapping
 from .utils.ms_info import make_ant_pairs, get_data_arrays
 from .utils.printing import print_progress_bar
 from .utils.clean import clean_binary_file
-from .utils.parallel import scatter_add
+from .utils.parallel import stack_chunk, finalize_chunk
+from .utils.reader import ChunkReader
 
 
 class Stack:
     """
     Stack measurement sets in template sva_output.ms
     """
-    def __init__(self, msin: list = None, outname: str = 'sva_output.ms', chunkmem: float = 1., tmp_folder: str = '.'):
+    def __init__(self, msin: list = None, outname: str = 'sva_output.ms', chunkmem: float = 1., tmp_folder: str = '.', ncpu: int = None):
         if not path.exists(outname):
             sys.exit(f"ERROR: Template {outname} has not been created or is deleted")
         print("\n\n==== Start stacking ====\n")
@@ -36,6 +37,10 @@ class Stack:
 
         # Memory and chunk size
         self.chunkmem = chunkmem
+
+        # Number of processes reading input MS in parallel (reading/decompressing is the bottleneck)
+        ncpu = ncpu or max(cpu_count() - 1, 1)
+        self.n_readers = max(1, min(ncpu // 2, 16))
 
         self.tmp_folder = tmp_folder
         if self.tmp_folder[-1]!='/':
@@ -72,7 +77,7 @@ class Stack:
     def stack_all(self, column: str = 'DATA', keep_DP3_uvw: bool = False, safe_mem: bool = False, extra_cooldowns: bool = False):
         """
         Stack all MS (weighted average with WEIGHT_SPECTRUM).
-        Every input MS is read once (UVW, WEIGHT_SPECTRUM and DATA together).
+        Every input MS is read once (UVW, WEIGHT_SPECTRUM and DATA together), by parallel reader processes.
 
         :param:
             - column: column name (currently only DATA)
@@ -95,73 +100,47 @@ class Stack:
                 uvw_sum = np.zeros((nrows_out, 3), dtype=np.float64)
                 uvw_weight = np.zeros((nrows_out, 1), dtype=np.float64)
 
+            # Chunks of all input MS (read in parallel by ChunkReader, accumulated in a fixed order)
+            info = {}
             for ms in self.mslist:
-                print(f'\nStack :: {ms}')
-
                 with table(ms + '::SPECTRAL_WINDOW', ack=False) as f:
                     freq_idxs = find_closest_index_list(f.getcol("CHAN_FREQ")[0], self.ref_freqs)
-
                 ref_rows, conjs = read_mapping(self.tmp_folder, ms)
-                print(f"{int(np.sum(conjs))} rows with reversed baseline (conjugate DATA, swap XY/YX, negate UVW)")
-
-                with table(path.abspath(ms), ack=False, readonly=True) as t:
+                with table(path.abspath(ms), ack=False) as t:
                     nrows = t.nrows()
-                    if len(ref_rows) != nrows:
-                        sys.exit(f"ERROR: mapping of {ms} does not match number of rows ({len(ref_rows)} != {nrows})")
-                    chunk_size = min(self.input_chunk_size(len(freq_idxs)), nrows)
-                    chunks = range(0, nrows, chunk_size)
-                    print(f'Stacking in {len(chunks)} chunks')
+                if len(ref_rows) != nrows:
+                    sys.exit(f"ERROR: mapping of {ms} does not match number of rows ({len(ref_rows)} != {nrows})")
+                print(f"{ms}: {nrows} rows, {int(np.sum(conjs))} with reversed baseline (conjugate DATA, swap XY/YX, negate UVW)")
+                info[path.abspath(ms)] = (freq_idxs, ref_rows, conjs, nrows)
 
-                    # Reused read buffers (getcolnp fills an existing array: no allocation + copy per chunk)
-                    weights_buf = np.empty((chunk_size, len(freq_idxs), 4), dtype=np.float32)
-                    data_buf = np.empty((chunk_size, len(freq_idxs), 4), dtype=np.complex64)
+            columns = ['WEIGHT_SPECTRUM', column] + (['UVW'] if stack_uvw else [])
+            max_chan = max(len(v[0]) for v in info.values())
+            total_rows = sum(v[3] for v in info.values())
+            chunk_size = self.input_chunk_size(columns, max_chan, total_rows)
+            tasks = [(ms, start, min(chunk_size, v[3] - start), len(v[0]))
+                     for ms, v in info.items() for start in range(0, v[3], chunk_size)]
+            last_task = {task[0]: n for n, task in enumerate(tasks)}
+            reader = ChunkReader(tasks, columns, chunk_size, max_chan, n_readers=self.n_readers)
+            print(f'\nStacking {len(info)} MS in {len(tasks)} chunks ({reader.n_readers} reader processes)')
 
-                    for n, start in enumerate(chunks):
-                        print_progress_bar(n, len(chunks))
-                        nrow = min(chunk_size, nrows - start)
+            for n, (task, arrays) in enumerate(reader):
+                print_progress_bar(n, len(tasks))
+                ms, start, nrow, nchan = task
+                freq_idxs, ref_rows, conjs, _ = info[ms]
+                stack_chunk(data_sum, weight_sum, np.asarray(ref_rows[start:start + nrow]), np.asarray(conjs[start:start + nrow]),
+                            freq_idxs, arrays[column], arrays['WEIGHT_SPECTRUM'],
+                            uvw_sum=uvw_sum if stack_uvw else None, uvw_weight=uvw_weight if stack_uvw else None,
+                            uvw=arrays['UVW'] if stack_uvw else None)
+                del arrays
 
-                        ref_row = np.asarray(ref_rows[start:start + nrow])
-                        conj = np.asarray(conjs[start:start + nrow])
-                        valid = ref_row >= 0
-                        all_valid = valid.all()
-                        if not all_valid:
-                            ref_row, conj = ref_row[valid], conj[valid]
-
-                        weights, data = weights_buf[:nrow], data_buf[:nrow]
-                        t.getcolnp('WEIGHT_SPECTRUM', weights, startrow=start, nrow=nrow)
-                        t.getcolnp(column, data, startrow=start, nrow=nrow)
-                        if not all_valid:
-                            weights, data = weights[valid], data[valid]
-
-                        # Reversed baselines: V_ba = conj(V_ab) with XY <-> YX
-                        if conj.any():
-                            data[conj] = np.conjugate(swap_cross_pols(data[conj]))
-                            weights[conj] = swap_cross_pols(weights[conj])
-
-                        # Weighted sums (NaN data counts as 0); weights are the same for all polarisations
-                        scatter_add(data_sum, ref_row, data, weights=weights, freq=freq_idxs, nan_to_zero=True)
-                        scatter_add(weight_sum, ref_row, np.ascontiguousarray(weights[..., 0]), freq=freq_idxs)
-
-                        if stack_uvw:
-                            uvw = t.getcol('UVW', startrow=start, nrow=nrow)
-                            if not all_valid:
-                                uvw = uvw[valid]
-                            uvw[conj] *= -1
-                            w = np.nanmean(weights[..., 0], axis=1).astype(np.float64)[:, None]
-                            scatter_add(uvw_weight, ref_row, w)
-                            scatter_add(uvw_sum, ref_row, uvw, weights=np.repeat(w, 3, axis=1))
-
-                        del data, weights
-
-                    del weights_buf, data_buf
-                    print_progress_bar(len(chunks), len(chunks))
-
-                gc.collect()
-                for arr in (data_sum, weight_sum):
-                    if isinstance(arr, np.memmap):
-                        arr.flush()
-                if extra_cooldowns:
-                    sleep(60)
+                if last_task[ms] == n:  # finished this MS
+                    for arr in (data_sum, weight_sum):
+                        if isinstance(arr, np.memmap):
+                            arr.flush()
+                    if extra_cooldowns:
+                        sleep(60)
+            print_progress_bar(len(tasks), len(tasks))
+            gc.collect()
 
             # Write output columns
             chunk_size = self.output_chunk_size()
@@ -180,20 +159,12 @@ class Stack:
                 print_progress_bar(n, len(chunks))
                 endp = min(startp + chunk_size, nrows_out)
 
-                weights = np.asarray(weight_sum[startp:endp])
-                weights4 = add_axis(weights, 4)
-                self.T.putcol('WEIGHT_SPECTRUM', weights4, startrow=startp, nrow=endp - startp)
-                # FLAG = (WEIGHT_SPECTRUM == 0)
-                self.T.putcol('FLAG', weights4 == 0, startrow=startp, nrow=endp - startp)
-                del weights4
-
-                # Normalise DATA with WEIGHT_SPECTRUM (for rows with any weight > 0)
-                subdat = np.array(data_sum[startp:endp])
-                subdat[subdat == 0] = np.nan
-                has_weight = np.any(weights > 0, axis=1)
-                with np.errstate(divide='ignore', invalid='ignore'):
-                    subdat[has_weight] = subdat[has_weight] / weights[has_weight][..., None]
-                self.T.putcol(column, subdat, startrow=startp, nrow=endp - startp)
+                # DATA normalised with WEIGHT_SPECTRUM, WEIGHT_SPECTRUM for all correlations, FLAG = (WEIGHT_SPECTRUM == 0)
+                data_out, weight_out, flag_out = finalize_chunk(data_sum[startp:endp], weight_sum[startp:endp])
+                self.T.putcol('WEIGHT_SPECTRUM', weight_out, startrow=startp, nrow=endp - startp)
+                self.T.putcol('FLAG', flag_out, startrow=startp, nrow=endp - startp)
+                self.T.putcol(column, data_out, startrow=startp, nrow=endp - startp)
+                del data_out, weight_out, flag_out
             print_progress_bar(len(chunks), len(chunks))
 
             del data_sum, weight_sum
@@ -202,11 +173,18 @@ class Stack:
 
         print("----------\n")
 
-    def input_chunk_size(self, nchan):
-        """Number of input rows per chunk: DATA + WEIGHT_SPECTRUM (+ copies) should fit in a quarter of the available RAM"""
+    def input_chunk_size(self, columns, nchan, total_rows):
+        """
+        Number of input rows per chunk: all read buffers (one per reader + 1) should fit in a quarter of the available RAM,
+        and there should be enough chunks to keep all readers busy
+        """
 
-        bytes_per_row = nchan * 4 * (8 + 4) * 3 + 64
-        return max(int(psutil.virtual_memory().available / self.chunkmem / 4 // bytes_per_row), 1000)
+        n_slots = self.n_readers + 1 if self.n_readers > 1 else 1
+        bytes_per_row = ChunkReader.bytes_per_row(columns, nchan) + nchan * 8 + 64
+        size = int(psutil.virtual_memory().available / self.chunkmem / 4 // (n_slots * bytes_per_row))
+        if self.n_readers > 1:
+            size = min(size, -(-total_rows // (2 * self.n_readers)))
+        return max(size, 1000)
 
     def output_chunk_size(self):
         """Number of output rows per chunk when writing"""

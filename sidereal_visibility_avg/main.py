@@ -109,7 +109,7 @@ def main():
     # Stack MS
     if not args.make_only_template:
         start_time = time()
-        s = Stack(args.msin, args.msout, tmp_folder=args.tmp, chunkmem=args.chunk_memory)
+        s = Stack(args.msin, args.msout, tmp_folder=args.tmp, chunkmem=args.chunk_memory, ncpu=cpucount)
         s.stack_all(keep_DP3_uvw=args.dp3_uvw, safe_mem=args.always_memmap, extra_cooldowns=args.extra_cooldowns)
         elapsed_time = time() - start_time
         print(f"Elapsed time for stacking: {elapsed_time} seconds")
