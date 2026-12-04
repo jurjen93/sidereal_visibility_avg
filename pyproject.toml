@@ -4,8 +4,18 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sidereal_visibility_avg"
-version = "2.1.0"
-dependencies = []
+version = "3.0.0"
+dependencies = [
+    "python-casacore",
+    "numpy",
+    "numba",
+    "scipy",
+    "astropy",
+    "psutil",
+]
+
+[project.optional-dependencies]
+plot = ["matplotlib"]
 
 [project.scripts]
 sva = "sidereal_visibility_avg.main:main"

@@ -2,8 +2,6 @@ import numpy as np
 from astropy.time import Time
 from astropy.coordinates import EarthLocation
 import astropy.units as u
-from joblib import Parallel, delayed
-from multiprocessing import cpu_count
 
 
 def mjd_seconds_to_lst_seconds_single(mjd_seconds, longitude_deg=6.869837):
@@ -29,7 +27,7 @@ def mjd_seconds_to_lst_seconds_single(mjd_seconds, longitude_deg=6.869837):
 
 def mjd_seconds_to_lst_seconds(mjd_seconds, longitude_deg=6.869837):
     """
-    Convert time in modified Julian Date time to LST with parallel processing.
+    Convert time in modified Julian Date time to LST.
 
     :param:
         - mjd_seconds: Array of modified Julian date time in seconds
