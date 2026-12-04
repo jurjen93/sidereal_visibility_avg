@@ -3,7 +3,6 @@ import numpy as np
 from casacore.tables import table
 from scipy.spatial import cKDTree
 from math import ceil
-from sklearn.neighbors import NearestNeighbors
 
 
 def make_odd(i):
@@ -80,15 +79,17 @@ def find_closest_index_list(a1, a2):
     Find the indices of the closest values between two arrays.
     """
 
-    a1, a2 = np.array(a1), np.array(a2)
+    a1, a2 = np.asarray(a1).ravel(), np.asarray(a2).ravel()
 
-    # Create a nearest neighbors model (use 'ball_tree' or 'kd_tree' for small, 'brute' for large datasets)
-    nbrs = NearestNeighbors(n_neighbors=1, algorithm='auto').fit(a2.reshape(-1, 1))
+    # Nearest value in sorted a2 (binary search)
+    order = np.argsort(a2, kind='stable')
+    a2_sorted = a2[order]
+    if len(a2_sorted) == 1:
+        return np.zeros(len(a1), dtype=np.int64)
+    idx = np.clip(np.searchsorted(a2_sorted, a1), 1, len(a2_sorted) - 1)
+    idx -= (a1 - a2_sorted[idx - 1]) <= (a2_sorted[idx] - a1)
 
-    # Find the nearest neighbors for each element in a1
-    distances, indices = nbrs.kneighbors(a1.reshape(-1, 1))
-
-    return indices.flatten()
+    return order[idx]
 
 
 def find_closest_index_multi_array(a1, a2):

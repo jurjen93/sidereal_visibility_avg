@@ -3,13 +3,12 @@ import numpy as np
 from os import path
 import sys
 import psutil
-from glob import glob
 from scipy.ndimage import gaussian_filter1d
 import gc
 from time import sleep
 
-from .utils.arrays_and_lists import find_closest_index_list, add_axis, is_range
-from .utils.file_handling import load_json, read_mapping
+from .utils.arrays_and_lists import find_closest_index_list, add_axis
+from .utils.mapping import read_mapping, swap_cross_pols
 from .utils.ms_info import make_ant_pairs, get_data_arrays
 from .utils.printing import print_progress_bar
 from .utils.clean import clean_binary_file
@@ -36,10 +35,7 @@ class Stack:
         F.close()
 
         # Memory and chunk size
-        self.total_memory = psutil.virtual_memory().total
-        self.total_memory /= chunkmem
-        self.chunk_size = int(self.total_memory / np.dtype(np.float128).itemsize / self.freq_len // 2)
-        print(f"\n---------------\nChunk size ==> {self.chunk_size}")
+        self.chunkmem = chunkmem
 
         self.tmp_folder = tmp_folder
         if self.tmp_folder[-1]!='/':
@@ -58,12 +54,14 @@ class Stack:
         baselines = np.c_[make_ant_pairs(ants.nrows(), 1)]
         ants.close()
 
+        # Output rows that receive data
+        ref_rows = np.concatenate([np.asarray(read_mapping(self.tmp_folder, ms)[0]) for ms in self.mslist])
+        ref_rows = np.unique(ref_rows[ref_rows >= 0])
+
         print('Smooth UVW')
         for idx_b, baseline in enumerate(baselines):
             print_progress_bar(idx_b, len(baselines))
-            idxs = []
-            for baseline_json in glob(self.tmp_folder+f"*baseline_mapping/{baseline[0]}-{baseline[1]}.json"):
-                idxs += list(load_json(baseline_json).values())
+            idxs = ref_rows[ref_rows % len(baselines) == idx_b]
             sorted_indices = np.argsort(time[idxs])
             for i in range(3):
                 uvw[np.array(idxs)[sorted_indices], i] = gaussian_filter1d(uvw[np.array(idxs)[sorted_indices], i], sigma=2)
@@ -73,189 +71,139 @@ class Stack:
 
     def stack_all(self, column: str = 'DATA', keep_DP3_uvw: bool = False, safe_mem: bool = False, extra_cooldowns: bool = False):
         """
-        Stack all MS
+        Stack all MS (weighted average with WEIGHT_SPECTRUM).
+        Every input MS is read once (UVW, WEIGHT_SPECTRUM and DATA together).
 
         :param:
             - column: column name (currently only DATA)
             - keep_DP3_uvw: keep DP3 UVW, no weighted average
             - safe_mem: limit RAM usage
+            - extra_cooldowns: sleep 1 minute after each MS
         """
 
-        if column == 'DATA':
-            # WEIGHT_SPECTRUM before DATA, so that FLAG and DATA normalisation can be done during writing
-            # (instead of two extra full passes over the output table with TaQL)
-            if keep_DP3_uvw:
-                columns = ['WEIGHT_SPECTRUM', column]
-            else:
-                columns = ['UVW', 'WEIGHT_SPECTRUM', column]
-        else:
+        if column != 'DATA':
             sys.exit("ERROR: Only column 'DATA' allowed (for now)")
-        weight_sum = None
+        stack_uvw = not keep_DP3_uvw
 
-        # Get output data
         with table(path.abspath(self.outname), readonly=False, ack=False) as self.T:
+            nrows_out = self.T.nrows()
 
-            # Loop over columns
-            for col in columns:
+            # Accumulators (memmap if too large for RAM)
+            data_sum, _ = get_data_arrays('DATA', nrows_out, self.freq_len, always_memmap=safe_mem, tmp_folder=self.tmp_folder)
+            weight_sum, _ = get_data_arrays('WEIGHT_SPECTRUM', nrows_out, self.freq_len, always_memmap=safe_mem, tmp_folder=self.tmp_folder)
+            if stack_uvw:
+                uvw_sum = np.zeros((nrows_out, 3), dtype=np.float64)
+                uvw_weight = np.zeros((nrows_out, 1), dtype=np.float64)
 
-                # Arrays to fill
-                if col == 'UVW':
-                    new_data, uvw_weights = get_data_arrays(col, self.T.nrows(), self.freq_len, always_memmap=safe_mem, tmp_folder=self.tmp_folder)
-                    if keep_DP3_uvw:
-                        new_data = self.T.getcol("UVW")
-                elif col=='WEIGHT_SPECTRUM':
-                    new_data, _ = get_data_arrays(col, self.T.nrows(), self.freq_len, always_memmap=safe_mem, tmp_folder=self.tmp_folder)
-                else:
-                    new_data, _ = get_data_arrays(col, self.T.nrows(), self.freq_len, always_memmap=safe_mem, tmp_folder=self.tmp_folder)
+            for ms in self.mslist:
+                print(f'\nStack :: {ms}')
 
-                # Loop over measurement sets
-                for ms in self.mslist:
+                with table(ms + '::SPECTRAL_WINDOW', ack=False) as f:
+                    freq_idxs = find_closest_index_list(f.getcol("CHAN_FREQ")[0], self.ref_freqs)
 
-                    print(f'\n{col} :: {ms}')
+                ref_rows, conjs = read_mapping(self.tmp_folder, ms)
+                print(f"{int(np.sum(conjs))} rows with reversed baseline (conjugate DATA, swap XY/YX, negate UVW)")
 
-                    # Open MS table to stack on output data
-                    t = table(f'{path.abspath(ms)}', ack=False, readonly=True)
+                with table(path.abspath(ms), ack=False, readonly=True) as t:
+                    nrows = t.nrows()
+                    if len(ref_rows) != nrows:
+                        sys.exit(f"ERROR: mapping of {ms} does not match number of rows ({len(ref_rows)} != {nrows})")
+                    chunk_size = self.input_chunk_size(len(freq_idxs))
+                    chunks = range(0, nrows, chunk_size)
+                    print(f'Stacking in {len(chunks)} chunks')
 
-                    # Get freqs offset
-                    if col != 'UVW':
-                        f = table(ms+'::SPECTRAL_WINDOW', ack=False)
-                        freqs = f.getcol("CHAN_FREQ")[0]
-                        freq_idxs = find_closest_index_list(freqs, self.ref_freqs)
-                        f.close()
+                    for n, start in enumerate(chunks):
+                        print_progress_bar(n, len(chunks))
+                        nrow = min(chunk_size, nrows - start)
 
-                    print('Collect relevant frequencies')
+                        ref_row = np.asarray(ref_rows[start:start + nrow])
+                        conj = np.asarray(conjs[start:start + nrow])
+                        valid = ref_row >= 0
+                        all_valid = valid.all()
+                        if not all_valid:
+                            ref_row, conj = ref_row[valid], conj[valid]
 
-                    # Make antenna mapping in parallel
-                    mapping_folder = self.tmp_folder + path.basename(ms) + '_baseline_mapping'
+                        weights = t.getcol('WEIGHT_SPECTRUM', startrow=start, nrow=nrow)
+                        data = t.getcol(column, startrow=start, nrow=nrow)
+                        if not all_valid:
+                            weights, data = weights[valid], data[valid]
 
-                    print('Read baseline mapping')
-                    indices, ref_indices = read_mapping(mapping_folder)
+                        # Reversed baselines: V_ba = conj(V_ab) with XY <-> YX
+                        if conj.any():
+                            data[conj] = np.conjugate(swap_cross_pols(data[conj]))
+                            weights[conj] = swap_cross_pols(weights[conj])
 
-                    # Only complex conjugate check for DATA columns
-                    if "DATA" in col:
-                        comp_conj = np.array(ref_indices) < 0
-                        print(f"{col} needs to complex conjugate {np.sum(comp_conj)} values.")
-                    else:
-                        comp_conj = None
+                        # Weighted sums (NaN data counts as 0); weights are the same for all polarisations
+                        scatter_add(data_sum, ref_row, data, weights=weights, freq=freq_idxs, nan_to_zero=True)
+                        scatter_add(weight_sum, ref_row, np.ascontiguousarray(weights[..., 0]), freq=freq_idxs)
 
-                    ref_indices = np.abs(ref_indices)
+                        if stack_uvw:
+                            uvw = t.getcol('UVW', startrow=start, nrow=nrow)
+                            if not all_valid:
+                                uvw = uvw[valid]
+                            uvw[conj] *= -1
+                            w = np.nanmean(weights[..., 0], axis=1).astype(np.float64)[:, None]
+                            scatter_add(uvw_weight, ref_row, w)
+                            scatter_add(uvw_sum, ref_row, uvw, weights=np.repeat(w, 3, axis=1))
 
-                    if len(indices)==0:
-                        sys.exit('ERROR: cannot find *_baseline_mapping folders')
+                        del data, weights
 
-                    # Chunked stacking!
-                    chunks = len(indices)//self.chunk_size + 1
-                    print(f'Stacking in {chunks} chunks')
-                    for chunk_idx in range(chunks):
-                        print_progress_bar(chunk_idx, chunks+1)
+                    print_progress_bar(len(chunks), len(chunks))
 
-                        start = chunk_idx * self.chunk_size
-                        end = start + self.chunk_size
+                gc.collect()
+                for arr in (data_sum, weight_sum):
+                    if isinstance(arr, np.memmap):
+                        arr.flush()
+                if extra_cooldowns:
+                    sleep(60)
 
-                        # Get indices
-                        row_idxs_new = ref_indices[start:end]
-                        row_idxs = np.asarray(indices[start:end], dtype=np.int64) - start
+            # Write output columns
+            chunk_size = self.output_chunk_size()
+            chunks = range(0, nrows_out, chunk_size)
 
-                        data = t.getcol(col, startrow=start, nrow=self.chunk_size)
+            if stack_uvw:
+                print('\nPut column UVW')
+                uvw_weight[uvw_weight == 0] = 1
+                uvw_sum /= uvw_weight
+                uvw_sum[uvw_sum != uvw_sum] = 0.
+                self.T.putcol('UVW', uvw_sum)
+                del uvw_sum, uvw_weight
 
-                        # Check if the row_idxs is a proper range
-                        if not is_range(row_idxs):
-                            data = data[row_idxs, :]
-                            norange = True
-                        else:
-                            norange = False
+            print('\nPut columns WEIGHT_SPECTRUM, FLAG and DATA')
+            for n, startp in enumerate(chunks):
+                print_progress_bar(n, len(chunks))
+                endp = min(startp + chunk_size, nrows_out)
 
-                        # Take complex conjugate for inverted baselines
-                        if comp_conj is not None:
-                            comp_conj_mask = comp_conj[start:end]
-                            if norange:
-                                comp_conj_mask = comp_conj_mask[row_idxs]
-                            if np.any(comp_conj_mask):
-                                np.conjugate(data[comp_conj_mask], out=data[comp_conj_mask])
+                weights = np.asarray(weight_sum[startp:endp])
+                weights4 = add_axis(weights, 4)
+                self.T.putcol('WEIGHT_SPECTRUM', weights4, startrow=startp, nrow=endp - startp)
+                # FLAG = (WEIGHT_SPECTRUM == 0)
+                self.T.putcol('FLAG', weights4 == 0, startrow=startp, nrow=endp - startp)
+                del weights4
 
-                        # Stacking (multi-threaded in-place weighted accumulation, see scatter_add)
-                        if col=='DATA':
-                            # Weighted sum with weight_spectrum (NaN data is counted as 0)
-                            weights = t.getcol('WEIGHT_SPECTRUM', startrow=start, nrow=self.chunk_size)
-                            if norange:
-                                weights = weights[row_idxs, :]
-                            scatter_add(new_data, row_idxs_new, data, weights=weights, freq=freq_idxs, nan_to_zero=True)
-                            del weights
+                # Normalise DATA with WEIGHT_SPECTRUM (for rows with any weight > 0)
+                subdat = np.array(data_sum[startp:endp])
+                subdat[subdat == 0] = np.nan
+                has_weight = np.any(weights > 0, axis=1)
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    subdat[has_weight] = subdat[has_weight] / weights[has_weight][..., None]
+                self.T.putcol(column, subdat, startrow=startp, nrow=endp - startp)
+            print_progress_bar(len(chunks), len(chunks))
 
-                        # Reduce to one polarisation, since weights have same values for other polarisations
-                        elif col=='WEIGHT_SPECTRUM':
-                            scatter_add(new_data, row_idxs_new, data[..., 0], freq=freq_idxs)
-
-                        elif col == 'UVW':
-
-                            weights = t.getcol("WEIGHT_SPECTRUM", startrow=start, nrow=self.chunk_size)[..., 0]
-                            if norange:
-                                weights = weights[row_idxs, :]
-                            weights = add_axis(np.nanmean(weights, axis=1), 3)
-
-                            # Stacking
-                            scatter_add(uvw_weights, row_idxs_new, weights)
-                            scatter_add(new_data, row_idxs_new, data, weights=weights)
-
-                            # cleanup
-                            weights = None
-
-                            try:
-                                uvw_weights.flush()
-                            except AttributeError:
-                                pass
-
-                        # cleanup
-                        data = None
-
-                    try:
-                        gc.collect()
-                        new_data.flush()
-                        if extra_cooldowns:
-                            sleep(60)
-                    except AttributeError:
-                        pass
-
-                    print_progress_bar(chunk_idx, chunks)
-                    t.close()
-
-                print(f'\nPut column {col}')
-                if col == 'UVW':
-                    uvw_weights[uvw_weights == 0] = 1
-                    new_data /= uvw_weights
-                    new_data[new_data != new_data] = 0.
-
-                chunks = range(self.T.nrows() // self.chunk_size + 1)
-                for chunk_idx in chunks:
-                    print_progress_bar(chunk_idx, len(chunks))
-                    startp = chunk_idx * self.chunk_size
-                    endp = min(startp + self.chunk_size, self.T.nrows())
-
-                    # Get chunk
-                    subdat = new_data[startp:endp]
-
-                    if col == 'WEIGHT_SPECTRUM':
-                        subdat = add_axis(subdat, 4)
-                        # FLAG = (WEIGHT_SPECTRUM == 0)
-                        self.T.putcol('FLAG', subdat == 0, startrow=startp, nrow=endp - startp)
-                    elif col == 'DATA':
-                        subdat[subdat == 0] = np.nan
-                        # Normalise DATA with WEIGHT_SPECTRUM (for rows with any weight > 0)
-                        weights = weight_sum[startp:endp]
-                        has_weight = np.any(weights > 0, axis=1)
-                        with np.errstate(divide='ignore', invalid='ignore'):
-                            subdat[has_weight] = subdat[has_weight] / weights[has_weight][..., None]
-
-                    self.T.putcol(col, subdat, startrow=startp, nrow=endp - startp)
-
-                # clean up (keep summed weights for DATA normalisation)
-                if col == 'WEIGHT_SPECTRUM':
-                    weight_sum = new_data
-                else:
-                    del new_data
-                    clean_binary_file(self.tmp_folder + col.lower() + '.tmp.dat')
-
-            del weight_sum
+            del data_sum, weight_sum
+            clean_binary_file(self.tmp_folder + 'data.tmp.dat')
             clean_binary_file(self.tmp_folder + 'weight_spectrum.tmp.dat')
 
         print("----------\n")
+
+    def input_chunk_size(self, nchan):
+        """Number of input rows per chunk: DATA + WEIGHT_SPECTRUM (+ copies) should fit in a quarter of the available RAM"""
+
+        bytes_per_row = nchan * 4 * (8 + 4) * 3 + 64
+        return max(int(psutil.virtual_memory().available / self.chunkmem / 4 // bytes_per_row), 1000)
+
+    def output_chunk_size(self):
+        """Number of output rows per chunk when writing"""
+
+        bytes_per_row = self.freq_len * 4 * (8 + 4 + 1) * 3
+        return max(int(psutil.virtual_memory().available / self.chunkmem / 4 // bytes_per_row), 1000)

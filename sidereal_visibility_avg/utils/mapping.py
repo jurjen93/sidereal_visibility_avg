@@ -1,0 +1,222 @@
+from os import path, makedirs
+from shutil import rmtree
+
+import numpy as np
+from numba import njit
+from casacore.tables import table
+from scipy.spatial import cKDTree
+
+from .lst import mjd_seconds_to_lst_seconds
+
+REF_ROW_FILE = 'ref_row.npy'
+CONJ_FILE = 'conj.npy'
+
+
+def mapping_folder(tmp_folder, ms):
+    """Mapping folder for input MS"""
+
+    return path.join(tmp_folder, path.basename(path.normpath(ms)) + '_baseline_mapping')
+
+
+def baseline_index(ant1, ant2, n_ant):
+    """
+    Baseline index of (ant1 < ant2) in the order of np.triu_indices(n_ant, k=1)
+    """
+
+    ant1 = np.asarray(ant1, dtype=np.int64)
+    ant2 = np.asarray(ant2, dtype=np.int64)
+    return ant1 * n_ant - ant1 * (ant1 + 1) // 2 + (ant2 - ant1 - 1)
+
+
+def nearest_index(sorted_ref, values):
+    """
+    Index of the nearest value in sorted_ref (ascending) for each element of values
+    """
+
+    sorted_ref = np.asarray(sorted_ref)
+    values = np.asarray(values)
+    if len(sorted_ref) == 1:
+        return np.zeros(values.shape, dtype=np.int64)
+    idx = np.clip(np.searchsorted(sorted_ref, values), 1, len(sorted_ref) - 1)
+    left, right = sorted_ref[idx - 1], sorted_ref[idx]
+    idx = idx - ((values - left) <= (right - values))
+    return idx.astype(np.int64)
+
+
+@njit(cache=True)
+def _update_nearest_in_time(rows, dt, uvw, best_dt, uvw_ref):
+    """For every output row, keep the UVW of the input row that is closest in time"""
+
+    for i in range(rows.shape[0]):
+        r = rows[i]
+        if dt[i] < best_dt[r]:
+            best_dt[r] = dt[i]
+            uvw_ref[r, 0] = uvw[i, 0]
+            uvw_ref[r, 1] = uvw[i, 1]
+            uvw_ref[r, 2] = uvw[i, 2]
+
+
+def swap_cross_pols(arr):
+    """Swap XY <-> YX (last axis with 4 correlations), needed for reversed baselines"""
+
+    return arr[..., [0, 2, 1, 3]]
+
+
+class Mapping:
+    """
+    Make the mapping from input MS rows to output MS rows
+
+    :param:
+        - mslist: input measurement sets
+        - outname: output (template) measurement set
+        - tmp_folder: folder to store mapping arrays
+        - time_lst_offset: offset that converts LST seconds to output TIME
+        - ncpu: number of threads for the nearest neighbour search
+        - chunk_rows: number of input rows read at once
+    """
+
+    def __init__(self, mslist, outname, tmp_folder, time_lst_offset, ncpu=1, chunk_rows=4_000_000):
+        self.mslist = mslist
+        self.outname = outname
+        self.tmp_folder = tmp_folder
+        self.time_lst_offset = time_lst_offset
+        self.ncpu = ncpu
+        self.chunk_rows = chunk_rows
+
+        with table(path.join(outname, 'ANTENNA'), ack=False) as ants:
+            self.ref_names = list(ants.getcol('NAME'))
+        self.n_ant = len(self.ref_names)
+        self.n_bl = self.n_ant * (self.n_ant - 1) // 2
+        self.name_to_id = {n: i for i, n in enumerate(self.ref_names)}
+
+        with table(outname, ack=False) as T:
+            self.nrows_out = T.nrows()
+            # TIME is regular: first n_bl rows have the first time, etc.
+            self.ref_time = T.getcol('TIME', startrow=0, nrow=self.nrows_out, rowincr=self.n_bl)
+        if self.n_bl * len(self.ref_time) != self.nrows_out:
+            raise ValueError(f"Unexpected output layout: {self.nrows_out} rows != {self.n_bl} baselines x {len(self.ref_time)} times")
+
+    def _antenna_map(self, ms):
+        """Map input antenna IDs to output antenna IDs (by name)"""
+
+        with table(path.join(ms, 'ANTENNA'), ack=False) as ants:
+            names = ants.getcol('NAME')
+        return np.array([self.name_to_id[n] for n in names], dtype=np.int64)
+
+    def _read_chunk(self, t, ant_map, start, nrow):
+        """Read chunk of input rows --> output row (LST nearest), conj flag, LST time, oriented UVW"""
+
+        a1 = ant_map[t.getcol('ANTENNA1', startrow=start, nrow=nrow)]
+        a2 = ant_map[t.getcol('ANTENNA2', startrow=start, nrow=nrow)]
+        conj = a1 > a2
+        lo, hi = np.minimum(a1, a2), np.maximum(a1, a2)
+
+        lst = mjd_seconds_to_lst_seconds(t.getcol('TIME', startrow=start, nrow=nrow)) + self.time_lst_offset
+        time_idx = nearest_index(self.ref_time, lst)
+
+        ref_row = time_idx * self.n_bl + baseline_index(lo, np.where(lo == hi, lo + 1, hi), self.n_ant)
+        ref_row[lo == hi] = -1  # no auto-correlations in output
+
+        uvw = t.getcol('UVW', startrow=start, nrow=nrow)
+        uvw[conj] *= -1  # orient as output baseline (ANTENNA1 < ANTENNA2)
+
+        return ref_row, conj, lst, uvw
+
+    def make_mapping(self, template_uvw=None):
+        """
+        Make mapping:
+            1) Map every input row to the output row with the same baseline and nearest LST time.
+            2) Output UVW = UVW of the input row that is closest in time (nearest neighbour interpolation),
+               unless template_uvw is given (e.g. from DP3).
+            3) Re-map every input row to the output row of the same baseline with the nearest UV coordinates.
+
+        :param:
+            - template_uvw: optional UVW of the template (shape (nrows_out, 3)); if None it is interpolated
+
+        :return:
+            - output UVW (nrows_out, 3), rows without data are 0
+        """
+
+        best_dt = np.full(self.nrows_out, np.inf)
+        uvw_ref = np.zeros((self.nrows_out, 3), dtype=np.float64)
+        max_uv = 1.0
+
+        # 1+2) LST mapping and nearest-in-time UVW
+        for ms in self.mslist:
+            print(f'\nMapping: {ms}')
+            folder = mapping_folder(self.tmp_folder, ms)
+            if path.isdir(folder):
+                rmtree(folder)
+            makedirs(folder)
+
+            ant_map = self._antenna_map(ms)
+            with table(ms, ack=False) as t:
+                nrows = t.nrows()
+                ref_rows = np.lib.format.open_memmap(path.join(folder, REF_ROW_FILE), mode='w+', dtype=np.int64, shape=(nrows,))
+                conjs = np.lib.format.open_memmap(path.join(folder, CONJ_FILE), mode='w+', dtype=bool, shape=(nrows,))
+                for start in range(0, nrows, self.chunk_rows):
+                    nrow = min(self.chunk_rows, nrows - start)
+                    ref_row, conj, lst, uvw = self._read_chunk(t, ant_map, start, nrow)
+                    ref_rows[start:start + nrow] = ref_row
+                    conjs[start:start + nrow] = conj
+                    valid = ref_row >= 0
+                    if valid.any():
+                        max_uv = max(max_uv, float(np.nanmax(np.abs(uvw[valid, :2]))))
+                    rows = ref_row[valid]
+                    dt = np.abs(lst[valid] - self.ref_time[rows // self.n_bl])
+                    _update_nearest_in_time(rows, dt, np.ascontiguousarray(uvw[valid]), best_dt, uvw_ref)
+                ref_rows.flush()
+                conjs.flush()
+                del ref_rows, conjs
+
+        candidates = np.flatnonzero(np.isfinite(best_dt))  # output rows that receive data
+        del best_dt
+        if template_uvw is not None:
+            uvw_ref = np.asarray(template_uvw, dtype=np.float64)
+
+        # 3) UVW mapping: nearest output UV point of the same baseline.
+        # One KD-tree for all baselines: separate baselines with a large offset in a third coordinate.
+        print('\nMake final UVW mapping to output dataset')
+        cand_uv = uvw_ref[candidates, :2]
+        cand_bl = (candidates % self.n_bl).astype(np.float64)
+        max_uv = max(max_uv, float(np.nanmax(np.abs(cand_uv))) if len(cand_uv) else 0.0)
+        offset = 10.0 * max_uv  # larger than any UV distance within a baseline
+        tree = cKDTree(np.c_[cand_uv, cand_bl * offset])
+
+        for ms in self.mslist:
+            folder = mapping_folder(self.tmp_folder, ms)
+            ref_rows = np.load(path.join(folder, REF_ROW_FILE), mmap_mode='r+')
+            conjs = np.load(path.join(folder, CONJ_FILE), mmap_mode='r')
+            with table(ms, ack=False) as t:
+                nrows = t.nrows()
+                for start in range(0, nrows, self.chunk_rows):
+                    nrow = min(self.chunk_rows, nrows - start)
+                    ref_row = np.array(ref_rows[start:start + nrow])
+                    valid = ref_row >= 0
+                    uvw = t.getcol('UVW', startrow=start, nrow=nrow)[valid]
+                    uvw[conjs[start:start + nrow][valid]] *= -1
+                    bl = ref_row[valid] % self.n_bl
+                    _, k = tree.query(np.c_[uvw[:, :2], bl * offset], workers=self.ncpu)
+                    new_rows = candidates[k]
+                    if np.any(new_rows % self.n_bl != bl):
+                        raise RuntimeError("UVW mapping matched a different baseline (should not happen)")
+                    ref_row[valid] = new_rows
+                    ref_rows[start:start + nrow] = ref_row
+            ref_rows.flush()
+            del ref_rows
+
+        return uvw_ref
+
+
+def read_mapping(tmp_folder, ms):
+    """
+    Read mapping of input MS
+
+    :return:
+        - ref_row: output row for each input row (-1 if not used), memory mapped
+        - conj: reversed baseline flag for each input row, memory mapped
+    """
+
+    folder = mapping_folder(tmp_folder, ms)
+    return (np.load(path.join(folder, REF_ROW_FILE), mmap_mode='r'),
+            np.load(path.join(folder, CONJ_FILE), mmap_mode='r'))

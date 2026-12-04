@@ -3,6 +3,7 @@ from glob import glob
 from os import system as run_command
 from casacore.tables import table
 from os import path, remove
+from .mapping import mapping_folder
 
 
 def clean_mapping_files(msin, tmp_folder='.'):
@@ -14,7 +15,9 @@ def clean_mapping_files(msin, tmp_folder='.'):
         tmp_folder += '/'
 
     for ms in msin:
-        rmtree(tmp_folder+path.basename(ms) + '_baseline_mapping')
+        folder = mapping_folder(tmp_folder, ms)
+        if path.isdir(folder):
+            rmtree(folder)
 
 def clean_binary_files(folder):
     """
