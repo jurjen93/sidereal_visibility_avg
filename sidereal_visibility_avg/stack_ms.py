@@ -13,7 +13,7 @@ from .utils.file_handling import load_json, read_mapping
 from .utils.ms_info import make_ant_pairs, get_data_arrays
 from .utils.printing import print_progress_bar
 from .utils.clean import clean_binary_file
-from .utils.parallel import multiply_arrays, sum_arrays
+from .utils.parallel import scatter_add
 
 
 class Stack:
@@ -82,12 +82,15 @@ class Stack:
         """
 
         if column == 'DATA':
+            # WEIGHT_SPECTRUM before DATA, so that FLAG and DATA normalisation can be done during writing
+            # (instead of two extra full passes over the output table with TaQL)
             if keep_DP3_uvw:
-                columns = [column, 'WEIGHT_SPECTRUM']
+                columns = ['WEIGHT_SPECTRUM', column]
             else:
-                columns = ['UVW', column, 'WEIGHT_SPECTRUM']
+                columns = ['UVW', 'WEIGHT_SPECTRUM', column]
         else:
             sys.exit("ERROR: Only column 'DATA' allowed (for now)")
+        weight_sum = None
 
         # Get output data
         with table(path.abspath(self.outname), readonly=False, ack=False) as self.T:
@@ -151,7 +154,7 @@ class Stack:
 
                         # Get indices
                         row_idxs_new = ref_indices[start:end]
-                        row_idxs = np.array([int(i - start) for i in indices[start:end]])
+                        row_idxs = np.asarray(indices[start:end], dtype=np.int64) - start
 
                         data = t.getcol(col, startrow=start, nrow=self.chunk_size)
 
@@ -170,22 +173,20 @@ class Stack:
                             if np.any(comp_conj_mask):
                                 np.conjugate(data[comp_conj_mask], out=data[comp_conj_mask])
 
+                        # Stacking (multi-threaded in-place weighted accumulation, see scatter_add)
                         if col=='DATA':
-                            # convert NaN to 0
-                            data[np.isnan(data)] = 0.
-
-                            # Multiply with weight_spectrum for weighted average
+                            # Weighted sum with weight_spectrum (NaN data is counted as 0)
                             weights = t.getcol('WEIGHT_SPECTRUM', startrow=start, nrow=self.chunk_size)
                             if norange:
                                 weights = weights[row_idxs, :]
-                            data = multiply_arrays(data, weights)
+                            scatter_add(new_data, row_idxs_new, data, weights=weights, freq=freq_idxs, nan_to_zero=True)
                             del weights
 
                         # Reduce to one polarisation, since weights have same values for other polarisations
                         elif col=='WEIGHT_SPECTRUM':
-                            data = data[..., 0]
+                            scatter_add(new_data, row_idxs_new, data[..., 0], freq=freq_idxs)
 
-                        if col == 'UVW':
+                        elif col == 'UVW':
 
                             weights = t.getcol("WEIGHT_SPECTRUM", startrow=start, nrow=self.chunk_size)[..., 0]
                             if norange:
@@ -193,16 +194,10 @@ class Stack:
                             weights = add_axis(np.nanmean(weights, axis=1), 3)
 
                             # Stacking
-                            uvw_weights[row_idxs_new, :] = sum_arrays(uvw_weights[row_idxs_new, :], weights)
-                            subdata = multiply_arrays(data, weights)
-                            if isinstance(new_data, np.memmap):
-                                buffer = new_data[row_idxs_new, :].copy()
-                                new_data[row_idxs_new, :] = sum_arrays(buffer, subdata)
-                            else:
-                                new_data[row_idxs_new, :] = sum_arrays(new_data[row_idxs_new, :], subdata)
+                            scatter_add(uvw_weights, row_idxs_new, weights)
+                            scatter_add(new_data, row_idxs_new, data, weights=weights)
 
                             # cleanup
-                            subdata = None
                             weights = None
 
                             try:
@@ -210,18 +205,8 @@ class Stack:
                             except AttributeError:
                                 pass
 
-                        else:
-                            # Stacking
-                            if isinstance(new_data, np.memmap):
-                                buffer = new_data[row_idxs_new[:, None], freq_idxs].copy()
-                                new_data[row_idxs_new[:, None], freq_idxs] = sum_arrays(buffer, data)
-                            else:
-                                new_data[row_idxs_new[:, None], freq_idxs] = sum_arrays(new_data[row_idxs_new[:, None],
-                                                                                        freq_idxs], data)
-
                         # cleanup
                         data = None
-                        buffer = None
 
                     try:
                         gc.collect()
@@ -251,21 +236,26 @@ class Stack:
 
                     if col == 'WEIGHT_SPECTRUM':
                         subdat = add_axis(subdat, 4)
+                        # FLAG = (WEIGHT_SPECTRUM == 0)
+                        self.T.putcol('FLAG', subdat == 0, startrow=startp, nrow=endp - startp)
                     elif col == 'DATA':
                         subdat[subdat == 0] = np.nan
+                        # Normalise DATA with WEIGHT_SPECTRUM (for rows with any weight > 0)
+                        weights = weight_sum[startp:endp]
+                        has_weight = np.any(weights > 0, axis=1)
+                        with np.errstate(divide='ignore', invalid='ignore'):
+                            subdat[has_weight] = subdat[has_weight] / weights[has_weight][..., None]
 
                     self.T.putcol(col, subdat, startrow=startp, nrow=endp - startp)
 
-                # clean up
-                del new_data
-                clean_binary_file(self.tmp_folder + col.lower() + '.tmp.dat')
+                # clean up (keep summed weights for DATA normalisation)
+                if col == 'WEIGHT_SPECTRUM':
+                    weight_sum = new_data
+                else:
+                    del new_data
+                    clean_binary_file(self.tmp_folder + col.lower() + '.tmp.dat')
 
-        # ADD FLAG
-        print(f'Put column FLAG')
-        taql(f'UPDATE {self.outname} SET FLAG = (WEIGHT_SPECTRUM == 0)')
-
-        # NORM DATA
-        print(f'Normalise column DATA')
-        taql(f'UPDATE {self.outname} SET DATA = (DATA / WEIGHT_SPECTRUM) WHERE ANY(WEIGHT_SPECTRUM > 0)')
+            del weight_sum
+            clean_binary_file(self.tmp_folder + 'weight_spectrum.tmp.dat')
 
         print("----------\n")

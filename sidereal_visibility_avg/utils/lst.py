@@ -39,15 +39,6 @@ def mjd_seconds_to_lst_seconds(mjd_seconds, longitude_deg=6.869837):
         - Array of time in LST (seconds)
     """
 
-    # Split the mjd_seconds array into chunks for parallel processing
-    n_jobs = max(cpu_count() - 1, 1)  # Use all available cores minus 1
-    chunk_size = len(mjd_seconds) // n_jobs
-
-    # Perform parallel processing
-    lst_seconds = Parallel(n_jobs=n_jobs)(
-        delayed(mjd_seconds_to_lst_seconds_single)(mjd_seconds[i:i + chunk_size], longitude_deg)
-        for i in range(0, len(mjd_seconds), chunk_size)
-    )
-
-    # Concatenate results from different workers
-    return np.concatenate(lst_seconds)
+    # Rows share a small set of unique time stamps (one per integration), so only convert those
+    uniq_time, inverse = np.unique(np.asarray(mjd_seconds), return_inverse=True)
+    return mjd_seconds_to_lst_seconds_single(uniq_time, longitude_deg)[inverse.ravel()]

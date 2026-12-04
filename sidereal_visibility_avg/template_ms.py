@@ -320,13 +320,13 @@ class Template:
                         uvw = np.memmap(self.tmp_folder+f'{path.basename(ms)}_uvw.tmp.dat', dtype=np.float32, mode='w+', shape=(f.nrows(), 3))
                         uvw[:] = f.getcol("UVW")
 
-        else:
-            UVW = np.memmap(self.tmp_folder+'UVW.tmp.dat', dtype=np.float32).reshape(-1, 3)
+                UVW.flush()
 
         # Refine UVW mapping from baseline input to baseline output
         print('\nMake final UVW mapping to output dataset')
         msdir = '/'.join(self.mslist[0].split('/')[0:-1])
-        process_func = partial(process_baseline_uvw, folder=msdir, UVW=UVW, tmpfolder=self.tmp_folder)
+        # Pass memmap path (not the array), so the full UVW array is not pickled for every baseline
+        process_func = partial(process_baseline_uvw, folder=msdir, UVW=self.tmp_folder+'UVW.tmp.dat', tmpfolder=self.tmp_folder)
         with ProcessPoolExecutor(max_workers=self.ncpu) as executor:
             future_to_baseline = {executor.submit(process_func, baseline): baseline for baseline in baselines}
 
@@ -443,9 +443,9 @@ class Template:
                 tnew.putcol("TIME_CENTROID", t)
                 tnew.putcol("ANTENNA1", ant1)
                 tnew.putcol("ANTENNA2", ant2)
-                tnew.putcol("EXPOSURE", np.array([np.diff(time_range)[0]] * nrows))
-                tnew.putcol("FLAG_ROW", np.array([False] * nrows))
-                tnew.putcol("INTERVAL", np.array([np.diff(time_range)[0]] * nrows))
+                tnew.putcol("EXPOSURE", np.full(nrows, np.diff(time_range)[0]))
+                tnew.putcol("FLAG_ROW", np.zeros(nrows, dtype=bool))
+                tnew.putcol("INTERVAL", np.full(nrows, np.diff(time_range)[0]))
 
             # Add SPECTRAL_WINDOW info
             self.add_spectral_window_table()

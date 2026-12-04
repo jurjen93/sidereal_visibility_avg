@@ -50,7 +50,7 @@ def repeat_elements(original_list, repeat_count):
         - A new list where each element from the original list is repeated.
     """
 
-    return np.array([element for element in original_list for _ in range(repeat_count)])
+    return np.repeat(np.asarray(original_list), repeat_count)
 
 
 def find_closest_index(arr, value):
@@ -131,8 +131,11 @@ def map_array_dict(arr, dct):
         (If an element in the input array does not have a corresponding mapping in the mapping_dict, it will be left unchanged)
     """
 
-    lookup = np.vectorize(lambda x: dct.get(x, x))
-    output_array = lookup(arr)
+    # Only look up the unique values (e.g. antenna IDs) instead of every element
+    arr = np.asarray(arr)
+    uniq, inverse = np.unique(arr, return_inverse=True)
+    mapped = np.array([dct.get(x, x) for x in uniq.tolist()])
+    output_array = mapped[inverse.ravel()].reshape(arr.shape)
 
     return output_array
 

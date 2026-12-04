@@ -16,33 +16,78 @@ min_chunk = 1024
 max_chunk = 65536
 
 
-@njit(parallel=True, fastmath=True, cache=True)
-def multiply_flat_arrays_numba(A_flat, B_flat, out_flat):
-    for i in prange(A_flat.size):
-        out_flat[i] = A_flat[i] * B_flat[i]
+@njit(parallel=True, cache=True)
+def _scatter_add_weighted(out, rows, freq, data, weights, order, bounds, nan_to_zero, zero):
+    """out[rows[i], freq[j], p] += data[i, j, p] * weights[i, j, p]
+    Each thread owns a group of input rows with the same output row --> race-free, contiguous writes."""
+    nchan, npol = data.shape[1], data.shape[2]
+    for g in prange(len(bounds) - 1):
+        for k in range(bounds[g], bounds[g + 1]):
+            i = order[k]
+            r = rows[i]
+            for j in range(nchan):
+                fj = freq[j]
+                for p in range(npol):
+                    d = data[i, j, p]
+                    if nan_to_zero and np.isnan(d):
+                        d = zero  # typed zero (keeps data precision; a literal 0 would upcast to complex128)
+                    out[r, fj, p] += d * weights[i, j, p]
 
-def multiply_arrays(A, B):
-    assert A.shape == B.shape, "Arrays must have the same shape"
-    A_flat = np.ascontiguousarray(A).ravel()
-    B_flat = np.ascontiguousarray(B).ravel()
-    out = np.empty(A_flat.size, dtype=A.dtype)
-    multiply_flat_arrays_numba(A_flat, B_flat, out)
-    return out.reshape(A.shape)
+
+@njit(parallel=True, cache=True)
+def _scatter_add(out, rows, freq, data, order, bounds):
+    """out[rows[i], freq[j], p] += data[i, j, p] (race-free, see _scatter_add_weighted)"""
+    nchan, npol = data.shape[1], data.shape[2]
+    for g in prange(len(bounds) - 1):
+        for k in range(bounds[g], bounds[g + 1]):
+            i = order[k]
+            r = rows[i]
+            for j in range(nchan):
+                fj = freq[j]
+                for p in range(npol):
+                    out[r, fj, p] += data[i, j, p]
 
 
-@njit(parallel=True, fastmath=True, cache=True)
-def sum_flat_arrays_numba(A_flat, B_flat, out_flat):
-    n = A_flat.size
-    for i in prange(n):
-        out_flat[i] = A_flat[i] + B_flat[i]
+def scatter_add(out, rows, data, weights=None, freq=None, nan_to_zero=False):
+    """
+    Multi-threaded in-place accumulation: out[rows[i], freq[j], ...] += data[i, j, ...] (* weights[i, j, ...])
+    Replaces gather --> sum --> scatter (3 temporary copies, single-threaded fancy indexing).
+    Input rows are grouped per output row, so threads never write to the same output row and
+    duplicate output rows are summed correctly.
 
-def sum_arrays(A, B):
-    assert A.shape == B.shape, "Arrays must have the same shape"
-    A_flat = np.ascontiguousarray(A).ravel()
-    B_flat = np.ascontiguousarray(B).ravel()
-    out = np.empty(A_flat.size, dtype=A.dtype)
-    sum_flat_arrays_numba(A_flat, B_flat, out)
-    return out.reshape(A.shape)
+    :param:
+        - out: output array (also np.memmap), shape (N, F, P), (N, F) with freq, or (N, K) without freq
+        - rows: output row index for each input row
+        - data: input array, shape (n, len(freq), P), (n, len(freq)), or (n, K) without freq
+        - weights: optional weights with same shape as data
+        - freq: output frequency index for each input channel (None if there is no frequency axis)
+        - nan_to_zero: treat NaN in data as 0 (before weighting)
+    """
+
+    rows = np.asarray(rows, dtype=np.int64)
+    if len(rows) == 0:
+        return
+    assert len(rows) == data.shape[0], "Number of output rows does not match number of input rows"
+
+    out = np.asarray(out)  # np.memmap --> ndarray view on same memory (no copy)
+    if freq is None:  # no frequency axis, e.g. UVW (N, 3)
+        out, data = out[:, None, :], data[:, None, :]
+        weights = None if weights is None else weights[:, None, :]
+        freq = np.zeros(1, dtype=np.int64)
+    elif data.ndim == 2:  # frequency axis without polarisation axis, e.g. WEIGHT_SPECTRUM (N, F)
+        out, data = out[..., None], data[..., None]
+        weights = None if weights is None else weights[..., None]
+    freq = np.asarray(freq, dtype=np.int64)
+
+    # Group input rows per output row (stable --> deterministic summation order)
+    order = np.argsort(rows, kind='stable')
+    rows_sorted = rows[order]
+    bounds = np.append(np.flatnonzero(np.r_[True, rows_sorted[1:] != rows_sorted[:-1]]), len(rows)).astype(np.int64)
+
+    if weights is None:
+        _scatter_add(out, rows, freq, data, order, bounds)
+    else:
+        _scatter_add_weighted(out, rows, freq, data, weights, order, bounds, nan_to_zero, data.dtype.type(0))
 
 
 @njit
@@ -115,12 +160,36 @@ def nozeros_nanmean(a, axis=None):
         return out_flat.reshape(out_shape)
 
 
-def process_antpair_batch(antpair_batch, antennas, ref_antennas, time_idxs):
+def group_rows_by_pair(pairs):
+    """
+    Group row indices by antenna pair in a single sort (instead of scanning all rows for every baseline).
+
+    :param:
+        - pairs: integer array with shape (N, 2)
+
+    :return:
+        - dict {(ant1, ant2): ascending row indices}
+    """
+
+    pairs = np.asarray(pairs, dtype=np.int64)
+    if len(pairs) == 0:
+        return {}
+    nmax = int(pairs.max()) + 1
+    key = pairs[:, 0] * nmax + pairs[:, 1]
+    order = np.argsort(key, kind='stable')  # stable --> rows stay ascending within each pair
+    uniq_keys, starts = np.unique(key[order], return_index=True)
+    ends = np.append(starts[1:], len(order))
+    return {(int(k // nmax), int(k % nmax)): order[s:e] for k, s, e in zip(uniq_keys, starts, ends)}
+
+
+def process_antpair_batch(antpair_batch, pair_rows, ref_pair_rows, time_idxs):
     """
     Process a batch of antenna pairs, creating JSON mappings.
+    pair_rows/ref_pair_rows: dicts {(ant1, ant2): row indices} from group_rows_by_pair (sorted antenna pairs)
     """
 
     mapping_batch = {}
+    empty = np.array([], dtype=np.int64)
 
     for antpair in antpair_batch:
 
@@ -131,8 +200,9 @@ def process_antpair_batch(antpair_batch, antennas, ref_antennas, time_idxs):
             inverse=False
 
         # Get indices for the antenna pair
-        pair_idx = np.squeeze(np.argwhere(np.all(antennas == antpair, axis=1)))
-        ref_pair_idx = np.squeeze(np.argwhere(np.all(ref_antennas == antpair, axis=1)))
+        key = (int(antpair[0]), int(antpair[1]))
+        pair_idx = pair_rows.get(key, empty)
+        ref_pair_idx = ref_pair_rows.get(key, empty)
 
         # Ensure indices are valid
         if pair_idx.size == 0 or ref_pair_idx.size == 0:
@@ -148,8 +218,9 @@ def process_antpair_batch(antpair_batch, antennas, ref_antennas, time_idxs):
         ref_pair_idx = ref_pair_idx[valid_time_idxs]
 
         # Create the mapping dictionary for each pair
-        mapping = {int(pair_idx[i]): (-1 if inverse else 1) * int(ref_pair_idx[i]) for i in range(min(len(pair_idx), len(ref_pair_idx)))}
-        mapping_batch[tuple(antpair)] = mapping  # Store in batch
+        n = min(len(pair_idx), len(ref_pair_idx))
+        mapping = dict(zip(pair_idx[:n].tolist(), ((-1 if inverse else 1) * ref_pair_idx[:n]).tolist()))
+        mapping_batch[key] = mapping  # Store in batch
 
     return mapping_batch
 
@@ -164,19 +235,27 @@ def run_parallel_mapping(uniq_ant_pairs, antennas, ref_antennas, time_idxs, mapp
     batch_size = max(len(uniq_ant_pairs) // cpucount, 1)  # Split tasks across all cores
     n_jobs = cpucount
 
+    # Group rows per baseline once (O(N log N)), so each worker only receives the rows of its own baselines
+    pair_rows = group_rows_by_pair(antennas)
+    ref_pair_rows = group_rows_by_pair(ref_antennas)
+
+    def subset(rows, batch):
+        keys = [tuple(sorted((int(a), int(b)))) for a, b in batch]
+        return {k: rows[k] for k in keys if k in rows}
+
     try:
         with ProcessPoolExecutor(max_workers=n_jobs) as executor:
             # Submit batches of antenna pairs for parallel processing
-            futures = [
-                executor.submit(
+            futures = []
+            for i in range(0, len(uniq_ant_pairs), batch_size):
+                batch = uniq_ant_pairs[i:i + batch_size]
+                futures.append(executor.submit(
                     process_antpair_batch,
-                    uniq_ant_pairs[i:i + batch_size],
-                    antennas,
-                    ref_antennas,
+                    batch,
+                    subset(pair_rows, batch),
+                    subset(ref_pair_rows, batch),
                     time_idxs
-                )
-                for i in range(0, len(uniq_ant_pairs), batch_size)
-            ]
+                ))
 
             for future in as_completed(futures):
                 try:
@@ -196,9 +275,12 @@ def run_parallel_mapping(uniq_ant_pairs, antennas, ref_antennas, time_idxs, mapp
 
 
 def process_baseline_uvw(baseline, folder, UVW, tmpfolder):
-    """Parallel processing of one baseline"""
+    """Parallel processing of one baseline
+    (UVW can be a path to the UVW memmap, to avoid pickling the full array for every baseline)"""
 
     try:
+        if isinstance(UVW, str):
+            UVW = np.memmap(UVW, dtype=np.float32, mode='r').reshape(-1, 3)
         folder = folder or '.'
         baseline_str = '-'.join(map(str, baseline))
         mapping_files = sorted(glob(f'{folder}/*_mapping/{baseline_str}.json'))

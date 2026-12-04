@@ -2,7 +2,7 @@ import json
 from os import path
 from glob import glob
 from concurrent.futures import ThreadPoolExecutor
-from numpy import array
+from numpy import array, concatenate, argsort, fromiter, int64
 
 def check_folder_exists(folder_path):
     """
@@ -25,17 +25,26 @@ def read_mapping(mapping_folder):
     # Get the list of JSON files
     json_files = glob(path.join(mapping_folder, "*.json"))
 
-    # Load JSON files in parallel
-    total_map = {}
+    if len(json_files) == 0:
+        return array([]), array([])
+
+    # Load JSON files in parallel, directly into integer arrays (no big merged dict)
     with ThreadPoolExecutor() as executor:
-        for result in executor.map(load_json, json_files):
-            total_map.update(result)
+        results = list(executor.map(load_json_as_arrays, json_files))
 
-    # Convert keys and values to integers and sort
-    total_map = {int(k): v for k, v in total_map.items()}
-    sorted_total_map = dict(sorted(total_map.items()))
+    indices = concatenate([r[0] for r in results])
+    ref_indices = concatenate([r[1] for r in results])
 
-    indices = array(list(sorted_total_map.keys()))
-    ref_indices = array(list(sorted_total_map.values()))
+    # Sort on input row index
+    order = argsort(indices, kind='stable')
 
-    return indices, ref_indices
+    return indices[order], ref_indices[order]
+
+
+def load_json_as_arrays(file_path):
+    """Load mapping json file as (keys, values) integer arrays"""
+
+    mapping = load_json(file_path)
+    keys = fromiter(map(int, mapping.keys()), dtype=int64, count=len(mapping))
+    values = fromiter(mapping.values(), dtype=int64, count=len(mapping))
+    return keys, values
