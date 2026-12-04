@@ -151,11 +151,12 @@ def make_ant_pairs(n_ant, n_time):
     """
 
     # Generate all unique pairs of antennas for one time slot
-    antenna_pairs = [(i, j) for i in range(n_ant) for j in range(i + 1, n_ant)]
+    # (same order as [(i, j) for i in range(n_ant) for j in range(i + 1, n_ant)])
+    ant1, ant2 = np.triu_indices(n_ant, k=1)
 
     # Expand the pairs across n_time time slots
-    antenna1 = np.array([pair[0] for pair in antenna_pairs] * n_time)
-    antenna2 = np.array([pair[1] for pair in antenna_pairs] * n_time)
+    antenna1 = np.tile(ant1, n_time)
+    antenna2 = np.tile(ant2, n_time)
 
     return antenna1, antenna2
 

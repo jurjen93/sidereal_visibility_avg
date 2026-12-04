@@ -3,7 +3,6 @@ import numpy as np
 from casacore.tables import table
 from scipy.spatial import cKDTree
 from math import ceil
-from sklearn.neighbors import NearestNeighbors
 
 
 def make_odd(i):
@@ -50,7 +49,7 @@ def repeat_elements(original_list, repeat_count):
         - A new list where each element from the original list is repeated.
     """
 
-    return np.array([element for element in original_list for _ in range(repeat_count)])
+    return np.repeat(np.asarray(original_list), repeat_count)
 
 
 def find_closest_index(arr, value):
@@ -80,15 +79,17 @@ def find_closest_index_list(a1, a2):
     Find the indices of the closest values between two arrays.
     """
 
-    a1, a2 = np.array(a1), np.array(a2)
+    a1, a2 = np.asarray(a1).ravel(), np.asarray(a2).ravel()
 
-    # Create a nearest neighbors model (use 'ball_tree' or 'kd_tree' for small, 'brute' for large datasets)
-    nbrs = NearestNeighbors(n_neighbors=1, algorithm='auto').fit(a2.reshape(-1, 1))
+    # Nearest value in sorted a2 (binary search)
+    order = np.argsort(a2, kind='stable')
+    a2_sorted = a2[order]
+    if len(a2_sorted) == 1:
+        return np.zeros(len(a1), dtype=np.int64)
+    idx = np.clip(np.searchsorted(a2_sorted, a1), 1, len(a2_sorted) - 1)
+    idx -= (a1 - a2_sorted[idx - 1]) <= (a2_sorted[idx] - a1)
 
-    # Find the nearest neighbors for each element in a1
-    distances, indices = nbrs.kneighbors(a1.reshape(-1, 1))
-
-    return indices.flatten()
+    return order[idx]
 
 
 def find_closest_index_multi_array(a1, a2):
@@ -131,8 +132,11 @@ def map_array_dict(arr, dct):
         (If an element in the input array does not have a corresponding mapping in the mapping_dict, it will be left unchanged)
     """
 
-    lookup = np.vectorize(lambda x: dct.get(x, x))
-    output_array = lookup(arr)
+    # Only look up the unique values (e.g. antenna IDs) instead of every element
+    arr = np.asarray(arr)
+    uniq, inverse = np.unique(arr, return_inverse=True)
+    mapped = np.array([dct.get(x, x) for x in uniq.tolist()])
+    output_array = mapped[inverse.ravel()].reshape(arr.shape)
 
     return output_array
 

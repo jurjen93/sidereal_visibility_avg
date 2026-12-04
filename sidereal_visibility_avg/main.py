@@ -50,7 +50,6 @@ def parse_args():
     parser.add_argument('--extra_cooldowns', action='store_true', help='Add extra 1-minute cooldown moments after intensive parallelisation (seems to magically help with intensive I/O jobs...).')
     parser.add_argument('--tmp', type=str, help='Temporary storage folder.', default='.')
     parser.add_argument('--ncpu', type=int, help='Maximum number of cpus (default is maximum available).', default=None)
-    parser.add_argument('--only_lst_mapping', action='store_true', help='Only LST UVW mapping (faster but less accurate).')
     parser.add_argument('--dp3_uvw', action='store_true', help='Make UVW coordinates with DP3 (typically less accurate).')
     parser.add_argument('--logfile', type=str, default='sva_log.txt', help='Path to the log file.')
     parser.add_argument('--skip_lofar_antenna_field', action='store_true', help='Skip putting LOFAR_ANTENNA_FIELD table in output SVA dataset. '
@@ -103,13 +102,14 @@ def main():
     # Make template
     t = Template(args.msin, args.msout, tmp_folder=args.tmp, ncpu=cpucount)
     t.make_template(overwrite=True, time_res=time_res, avg_factor=avg, dysco_bitrate=args.dysco_bitrate,
-                    only_lst_mapping=args.only_lst_mapping, DP3_uvw=args.dp3_uvw, skip_lofar_antenna_field=args.skip_lofar_antenna_field)
+                    DP3_uvw=args.dp3_uvw, skip_lofar_antenna_field=args.skip_lofar_antenna_field,
+                    write_uvw=args.make_only_template)  # stacking overwrites UVW
     print("\n############\nTemplate creation completed\n############")
 
     # Stack MS
     if not args.make_only_template:
         start_time = time()
-        s = Stack(args.msin, args.msout, tmp_folder=args.tmp, chunkmem=args.chunk_memory)
+        s = Stack(args.msin, args.msout, tmp_folder=args.tmp, chunkmem=args.chunk_memory, ncpu=cpucount)
         s.stack_all(keep_DP3_uvw=args.dp3_uvw, safe_mem=args.always_memmap, extra_cooldowns=args.extra_cooldowns)
         elapsed_time = time() - start_time
         print(f"Elapsed time for stacking: {elapsed_time} seconds")

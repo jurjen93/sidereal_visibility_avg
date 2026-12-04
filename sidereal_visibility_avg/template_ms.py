@@ -4,18 +4,15 @@ from os import path, makedirs, cpu_count, environ
 from os import system as run_command
 import sys
 from shutil import rmtree
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor
 import gc
-from functools import partial
 
-from .utils.parallel import run_parallel_mapping, process_baseline_uvw, process_baseline_int
+from .utils.mapping import Mapping
 from .utils.dysco import compress
-from .utils.arrays_and_lists import repeat_elements, map_array_dict, find_closest_index_list
+from .utils.arrays_and_lists import repeat_elements
 from .utils.file_handling import check_folder_exists
-from .utils.ms_info import get_station_id, same_phasedir, unique_station_list, n_baselines, make_ant_pairs, process_ms
-from .utils.lst import mjd_seconds_to_lst_seconds, mjd_seconds_to_lst_seconds_single
-from .utils.printing import print_progress_bar
-from .utils.uvw import resample_uwv
+from .utils.ms_info import same_phasedir, unique_station_list, n_baselines, make_ant_pairs, process_ms
+from .utils.lst import mjd_seconds_to_lst_seconds_single
 
 
 class Template:
@@ -57,7 +54,9 @@ class Template:
                     lst_tr = mjd_seconds_to_lst_seconds_single(t.getcol("TIME_RANGE")[0][0])
                     lst_offset = tr - lst_tr
                     times.append(lst_offset)
-            self._time_lst_offset = np.median(times)
+            # Offset of one actual observation (lower median). Averaging offsets of observations on different days
+            # (np.median with an even number of MS) shifts the output TIME by up to 12h in LST w.r.t. the data.
+            self._time_lst_offset = np.sort(times)[(len(times) - 1) // 2]
         return self._time_lst_offset
 
     def get_element_offset(self, station):
@@ -107,10 +106,7 @@ class Template:
 
         # Extract information from collected subtables
         stations = [sp[0] for sp in self.station_info]
-        st_id = dict(zip(set(
-            [stat[0:8] for stat in stations]),
-            range(len(set([stat[0:8] for stat in stations])))
-        ))
+        st_id = {st: n for n, st in enumerate(dict.fromkeys(stat[0:8] for stat in stations))}
         ids = [st_id[s[0:8]] for s in stations]
         positions = np.array([sp[1] for sp in self.station_info])
         diameters = np.array([sp[2] for sp in self.station_info])
@@ -176,62 +172,18 @@ class Template:
             tnew_station.putcol("FLAG_ROW", np.array([False] * len(lofar_names)))
             tnew_station.putcol("CLOCK_ID", np.array(clock, dtype=int))
 
-    def make_mapping_lst(self):
+    def make_uvw(self, dysco_bitrate: int = None, DP3_uvw: bool = False, write_uvw: bool = True):
         """
-        Make mapping json files essential for efficient stacking.
-        This step maps based on the LST time (since this is faster than multi-D-arrays).
-        """
+        Make mapping from input MS to output MS and calculate UVW (nearest neighbour interpolation, or with DP3)
 
-        outname = self.outname  # Cache instance variables locally
-        time_lst_offset = self.time_lst_offset
-
-        with taql(f"SELECT TIME,ANTENNA1,ANTENNA2 FROM {path.abspath(outname)}") as T:
-            ref_time = T.getcol("TIME")
-            ref_antennas = np.c_[T.getcol("ANTENNA1"), T.getcol("ANTENNA2")]
-
-        ref_uniq_time = np.unique(ref_time)
-
-        ref_stats, ref_ids = get_station_id(outname)
-
-        # Process each MS file in parallel
-        for ms in self.mslist:
-            print(f'\nMapping: {ms}')
-
-            # Open the MS table and read columns
-            with taql(f"SELECT TIME,ANTENNA1,ANTENNA2 FROM {path.abspath(ms)}") as t:
-
-                # Mapping folder for the current MS
-                mapping_folder = self.tmp_folder + path.basename(ms) + '_baseline_mapping'
-
-                if not check_folder_exists(mapping_folder):
-                    makedirs(mapping_folder, exist_ok=False)
-
-                    # Fetch MS info and map antenna IDs
-                    new_stats, new_ids = get_station_id(ms)
-                    id_map = {new_id: ref_stats.index(stat) for new_id, stat in zip(new_ids, new_stats)}
-
-                    # Convert TIME to LST
-                    time = mjd_seconds_to_lst_seconds(t.getcol("TIME")) + time_lst_offset
-                    uniq_time = np.unique(time)
-                    time_idxs = find_closest_index_list(uniq_time, ref_uniq_time)
-
-                    # Map antennas and compute unique pairs
-                    antennas = np.c_[map_array_dict(t.getcol("ANTENNA1"), id_map), map_array_dict(t.getcol("ANTENNA2"), id_map)]
-                    uniq_ant_pairs = np.unique(antennas, axis=0)
-                    antennas = np.sort(antennas, axis=1)
-
-                    # Run parallel mapping
-                    run_parallel_mapping(uniq_ant_pairs, antennas, ref_antennas, time_idxs, mapping_folder, self.ncpu)
-                else:
-                    print(f'{mapping_folder} already exists')
-
-    def make_uvw(self, dysco_bitrate: int = None, only_lst_mapping: bool = False, DP3_uvw: bool = False):
-        """
-        Calculate UVW with DP3 (this step also compresses data)
+        :param:
+            - dysco_bitrate: Dysco compression bit rate
+            - DP3_uvw: Use DP3 to calculate uvw
+            - write_uvw: write interpolated UVW in template (not needed if stacking overwrites UVW)
         """
 
-        # # Use DP3 to calculate UVW coordinates
-        if not only_lst_mapping and DP3_uvw:
+        # Use DP3 to calculate UVW coordinates
+        if DP3_uvw:
             cmd = f"DP3 msin={self.outname} msout={self.outname}.tmp steps=[up] up.type=upsample up.timestep=2 up.updateuvw=True"
             if dysco_bitrate is not None:
                 cmd+=f" msout.storagemanager='dysco' msout.storagemanager.databitrate={dysco_bitrate}"
@@ -242,107 +194,24 @@ class Template:
         elif dysco_bitrate is not None:
             compress(self.outname, dysco_bitrate)
 
-        # Make LST baseline/time mapping
-        self.make_mapping_lst()
+        template_uvw = None
+        if DP3_uvw:
+            with table(self.outname, ack=False) as T:
+                template_uvw = T.getcol("UVW")
 
-        # Nearest neighbouring interpolation of UVW
-        if not DP3_uvw and not only_lst_mapping:
-            self.nearest_interpol_uvw()
+        # LST mapping --> nearest neighbour UVW interpolation --> UVW mapping (see utils/mapping.py)
+        mapping = Mapping(self.mslist, self.outname, self.tmp_folder, self.time_lst_offset, ncpu=self.ncpu)
+        uvw = mapping.make_mapping(template_uvw=template_uvw)
 
-        # Update baseline mapping
-        if not only_lst_mapping:
-            self.make_mapping_uvw()
-
-    def nearest_interpol_uvw(self):
-        """
-        Nearest neighbour interpolation (alternative UVW)
-        """
-
-        # Get baselines
-        with table(self.outname + "::ANTENNA", ack=False) as ants:
-            baselines = np.c_[make_ant_pairs(ants.nrows(), 1)]
-
-        print("Resample UVW through interpolation")
-        with table(self.outname, readonly=False, ack=False) as T:
-            UVW = np.memmap(self.tmp_folder+'UVW.tmp.dat', dtype=np.float32, mode='w+', shape=(T.nrows(), 3))
-            TIME = np.memmap(self.tmp_folder+'TIME.tmp.dat', dtype=np.float64, mode='w+', shape=(T.nrows()))
-            TIME[:] = T.getcol("TIME")
-
-            for ms_idx, ms in enumerate(sorted(self.mslist)):
-                with table(ms, ack=False) as f:
-                    uvw = np.memmap(self.tmp_folder+f'{path.basename(ms)}_uvw.tmp.dat', dtype=np.float32, mode='w+', shape=(f.nrows(), 3))
-                    time = np.memmap(self.tmp_folder+f'{path.basename(ms)}_time.tmp.dat', dtype=np.float64, mode='w+', shape=(f.nrows()))
-
-                    uvw[:] = f.getcol("UVW")
-                    time[:] = mjd_seconds_to_lst_seconds(f.getcol("TIME")) + self.time_lst_offset
-
-            # Determine number of workers
-            num_workers = min(max(cpu_count()-1, 1), 64)
-
-            batch_size = max(1, len(baselines) // num_workers)  # Ensure at least one baseline per batch
-            with ProcessPoolExecutor(max_workers=self.ncpu) as executor:
-                future_to_baseline = {
-                    executor.submit(process_baseline_int, range(i, min(i + batch_size, len(baselines))), baselines,
-                                    self.mslist, self.tmp_folder): i
-                    for i in range(0, len(baselines), batch_size)
-                }
-
-                for future in as_completed(future_to_baseline):
-                    results = future.result()
-                    for row_idxs, uvws, baseline, time in results:
-                        if len(time)>0:
-                            UVW[row_idxs] = resample_uwv(uvws, row_idxs, time, TIME)
-                        else:
-                            print(f"No data for baseline {baseline}.")
-            UVW.flush()
-            T.putcol("UVW", UVW)
-
-        gc.collect()
-
-    def make_mapping_uvw(self):
-        """
-        Update UVW mapping
-        """
-
-        # Get baselines
-        with table(self.outname + "::ANTENNA", ack=False) as ants:
-            baselines = np.c_[make_ant_pairs(ants.nrows(), 1)]
-
-        # Make memmaps if not exist yet
-        if not path.exists(self.tmp_folder+'UVW.tmp.dat'):
+        if not DP3_uvw and write_uvw:
+            print("Put interpolated UVW in template")
             with table(self.outname, readonly=False, ack=False) as T:
-                UVW = np.memmap(self.tmp_folder+'UVW.tmp.dat', dtype=np.float32, mode='w+', shape=(T.nrows(), 3))
-                with table(self.outname, ack=False) as T:
-                    UVW[:] = T.getcol("UVW")
-
-                for ms_idx, ms in enumerate(sorted(self.mslist)):
-                    with table(ms, ack=False) as f:
-                        uvw = np.memmap(self.tmp_folder+f'{path.basename(ms)}_uvw.tmp.dat', dtype=np.float32, mode='w+', shape=(f.nrows(), 3))
-                        uvw[:] = f.getcol("UVW")
-
-        else:
-            UVW = np.memmap(self.tmp_folder+'UVW.tmp.dat', dtype=np.float32).reshape(-1, 3)
-
-        # Refine UVW mapping from baseline input to baseline output
-        print('\nMake final UVW mapping to output dataset')
-        msdir = '/'.join(self.mslist[0].split('/')[0:-1])
-        process_func = partial(process_baseline_uvw, folder=msdir, UVW=UVW, tmpfolder=self.tmp_folder)
-        with ProcessPoolExecutor(max_workers=self.ncpu) as executor:
-            future_to_baseline = {executor.submit(process_func, baseline): baseline for baseline in baselines}
-
-            for n, future in enumerate(as_completed(future_to_baseline)):
-                baseline = future_to_baseline[future]
-                try:
-                    future.result()  # Get the result
-                except Exception as e:
-                    sys.exit(f'ERROR: Baseline {baseline} generated an exception: {e}')
-
-                print_progress_bar(n + 1, len(baselines))
+                T.putcol("UVW", uvw)
 
         gc.collect()
 
     def make_template(self, overwrite: bool = True, time_res: int = None, avg_factor: float = 1, dysco_bitrate: int = None,
-                      only_lst_mapping: bool = False, DP3_uvw: bool = False, skip_lofar_antenna_field: bool = False):
+                      DP3_uvw: bool = False, skip_lofar_antenna_field: bool = False, write_uvw: bool = True):
         """
         Make template MS based on existing MS
 
@@ -351,9 +220,9 @@ class Template:
             - time_res: time resolution in seconds
             - avg_factor: averaging factor
             - dysco_bitrate: Dysco compression bit rate
-            - only_lst_mapping: Only LST mapping
             - DP3_uvw: Use DP3 to calculate uvw
             - skip_lofar_antenna_field: Skip adding proper LOFAR_ANTENNA_FIELD
+            - write_uvw: write interpolated UVW in template (not needed if stacking overwrites UVW)
         """
 
         if overwrite:
@@ -366,10 +235,10 @@ class Template:
         unique_stations, unique_channels, unique_lofar_stations = [], [], []
         min_t_lst, min_dt, dfreq_min, max_t_lst = None, None, None, None
 
-        with ProcessPoolExecutor() as executor:
-            future_to_ms = {executor.submit(process_ms, ms): ms for ms in self.mslist}
-            for future in as_completed(future_to_ms):
-                stations, lofar_stations, channels, dfreq, dt, min_t, max_t = future.result()
+        # (results in order of mslist, so that the output station order is deterministic)
+        with ProcessPoolExecutor(max_workers=min(len(self.mslist), self.ncpu)) as executor:
+            for result in executor.map(process_ms, self.mslist):
+                stations, lofar_stations, channels, dfreq, dt, min_t, max_t = result
 
                 if min_t_lst is None:
                     min_t_lst, min_dt, dfreq_min, max_t_lst = min_t, dt, dfreq, max_t
@@ -420,12 +289,16 @@ class Template:
                 newdesc_data[col]['shape'] = np.array([self.chan_num, 4])
 
             # Defaults
-            newdesc_data['DATA']['dataManagerType'] = 'StandardStMan'
-            newdesc_data['DATA']['dataManagerGroup'] = 'StandardStMan'
+            # DATA and WEIGHT_SPECTRUM in tiled storage managers (~1 MB tiles): fast table creation and bulk writes
+            for col in ['DATA', 'WEIGHT_SPECTRUM']:
+                newdesc_data[col]['dataManagerType'] = 'TiledColumnStMan'
+                newdesc_data[col]['dataManagerGroup'] = 'Tiled' + col
+            tile_rows = max(1, 2**20 // (self.chan_num * 4 * 8))
+            dminfo = {f'*{n + 1}': {'TYPE': 'TiledColumnStMan', 'NAME': 'Tiled' + col, 'SEQNR': n, 'COLUMNS': [col],
+                                    'SPEC': {'DEFAULTTILESHAPE': np.array([4, self.chan_num, tile_rows], dtype=np.int32)}}
+                      for n, col in enumerate(['DATA', 'WEIGHT_SPECTRUM'])}
             newdesc_data['UVW']['dataManagerType'] = 'StandardStMan'
             newdesc_data['UVW']['dataManagerGroup'] = 'StandardStMan'
-            newdesc_data['WEIGHT_SPECTRUM']['dataManagerType'] = 'StandardStMan'
-            newdesc_data['WEIGHT_SPECTRUM']['dataManagerGroup'] = 'StandardStMan'
             newdesc_data['ANTENNA1']['dataManagerType'] = 'StandardStMan'
             newdesc_data['ANTENNA1']['dataManagerGroup'] = 'StandardStMan'
             newdesc_data['ANTENNA2']['dataManagerType'] = 'StandardStMan'
@@ -434,7 +307,7 @@ class Template:
             newdesc_data.pop('_keywords_')
 
             # Make main table
-            default_ms(self.outname, newdesc_data)
+            default_ms(self.outname, newdesc_data, dminfo)
             with table(self.outname, readonly=False, ack=False) as tnew:
                 tnew.addrows(nrows)
                 ant1, ant2 = make_ant_pairs(len(self.station_info), len(time_range))
@@ -443,9 +316,9 @@ class Template:
                 tnew.putcol("TIME_CENTROID", t)
                 tnew.putcol("ANTENNA1", ant1)
                 tnew.putcol("ANTENNA2", ant2)
-                tnew.putcol("EXPOSURE", np.array([np.diff(time_range)[0]] * nrows))
-                tnew.putcol("FLAG_ROW", np.array([False] * nrows))
-                tnew.putcol("INTERVAL", np.array([np.diff(time_range)[0]] * nrows))
+                tnew.putcol("EXPOSURE", np.full(nrows, np.diff(time_range)[0]))
+                tnew.putcol("FLAG_ROW", np.zeros(nrows, dtype=bool))
+                tnew.putcol("INTERVAL", np.full(nrows, np.diff(time_range)[0]))
 
             # Add SPECTRAL_WINDOW info
             self.add_spectral_window_table()
@@ -466,4 +339,4 @@ class Template:
                     print(f"Error processing '{subtbl}': {e}")
 
         # Make UVW column
-        self.make_uvw(dysco_bitrate=dysco_bitrate, only_lst_mapping=only_lst_mapping, DP3_uvw=DP3_uvw)
+        self.make_uvw(dysco_bitrate=dysco_bitrate, DP3_uvw=DP3_uvw, write_uvw=write_uvw)
