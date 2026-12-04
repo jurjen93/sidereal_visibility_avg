@@ -172,9 +172,14 @@ class Template:
             tnew_station.putcol("FLAG_ROW", np.array([False] * len(lofar_names)))
             tnew_station.putcol("CLOCK_ID", np.array(clock, dtype=int))
 
-    def make_uvw(self, dysco_bitrate: int = None, DP3_uvw: bool = False):
+    def make_uvw(self, dysco_bitrate: int = None, DP3_uvw: bool = False, write_uvw: bool = True):
         """
         Make mapping from input MS to output MS and calculate UVW (nearest neighbour interpolation, or with DP3)
+
+        :param:
+            - dysco_bitrate: Dysco compression bit rate
+            - DP3_uvw: Use DP3 to calculate uvw
+            - write_uvw: write interpolated UVW in template (not needed if stacking overwrites UVW)
         """
 
         # Use DP3 to calculate UVW coordinates
@@ -198,7 +203,7 @@ class Template:
         mapping = Mapping(self.mslist, self.outname, self.tmp_folder, self.time_lst_offset, ncpu=self.ncpu)
         uvw = mapping.make_mapping(template_uvw=template_uvw)
 
-        if not DP3_uvw:
+        if not DP3_uvw and write_uvw:
             print("Put interpolated UVW in template")
             with table(self.outname, readonly=False, ack=False) as T:
                 T.putcol("UVW", uvw)
@@ -206,7 +211,7 @@ class Template:
         gc.collect()
 
     def make_template(self, overwrite: bool = True, time_res: int = None, avg_factor: float = 1, dysco_bitrate: int = None,
-                      DP3_uvw: bool = False, skip_lofar_antenna_field: bool = False):
+                      DP3_uvw: bool = False, skip_lofar_antenna_field: bool = False, write_uvw: bool = True):
         """
         Make template MS based on existing MS
 
@@ -217,6 +222,7 @@ class Template:
             - dysco_bitrate: Dysco compression bit rate
             - DP3_uvw: Use DP3 to calculate uvw
             - skip_lofar_antenna_field: Skip adding proper LOFAR_ANTENNA_FIELD
+            - write_uvw: write interpolated UVW in template (not needed if stacking overwrites UVW)
         """
 
         if overwrite:
@@ -283,12 +289,16 @@ class Template:
                 newdesc_data[col]['shape'] = np.array([self.chan_num, 4])
 
             # Defaults
-            newdesc_data['DATA']['dataManagerType'] = 'StandardStMan'
-            newdesc_data['DATA']['dataManagerGroup'] = 'StandardStMan'
+            # DATA and WEIGHT_SPECTRUM in tiled storage managers (~1 MB tiles): fast table creation and bulk writes
+            for col in ['DATA', 'WEIGHT_SPECTRUM']:
+                newdesc_data[col]['dataManagerType'] = 'TiledColumnStMan'
+                newdesc_data[col]['dataManagerGroup'] = 'Tiled' + col
+            tile_rows = max(1, 2**20 // (self.chan_num * 4 * 8))
+            dminfo = {f'*{n + 1}': {'TYPE': 'TiledColumnStMan', 'NAME': 'Tiled' + col, 'SEQNR': n, 'COLUMNS': [col],
+                                    'SPEC': {'DEFAULTTILESHAPE': np.array([4, self.chan_num, tile_rows], dtype=np.int32)}}
+                      for n, col in enumerate(['DATA', 'WEIGHT_SPECTRUM'])}
             newdesc_data['UVW']['dataManagerType'] = 'StandardStMan'
             newdesc_data['UVW']['dataManagerGroup'] = 'StandardStMan'
-            newdesc_data['WEIGHT_SPECTRUM']['dataManagerType'] = 'StandardStMan'
-            newdesc_data['WEIGHT_SPECTRUM']['dataManagerGroup'] = 'StandardStMan'
             newdesc_data['ANTENNA1']['dataManagerType'] = 'StandardStMan'
             newdesc_data['ANTENNA1']['dataManagerGroup'] = 'StandardStMan'
             newdesc_data['ANTENNA2']['dataManagerType'] = 'StandardStMan'
@@ -297,7 +307,7 @@ class Template:
             newdesc_data.pop('_keywords_')
 
             # Make main table
-            default_ms(self.outname, newdesc_data)
+            default_ms(self.outname, newdesc_data, dminfo)
             with table(self.outname, readonly=False, ack=False) as tnew:
                 tnew.addrows(nrows)
                 ant1, ant2 = make_ant_pairs(len(self.station_info), len(time_range))
@@ -329,4 +339,4 @@ class Template:
                     print(f"Error processing '{subtbl}': {e}")
 
         # Make UVW column
-        self.make_uvw(dysco_bitrate=dysco_bitrate, DP3_uvw=DP3_uvw)
+        self.make_uvw(dysco_bitrate=dysco_bitrate, DP3_uvw=DP3_uvw, write_uvw=write_uvw)

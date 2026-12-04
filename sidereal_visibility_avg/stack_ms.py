@@ -108,9 +108,13 @@ class Stack:
                     nrows = t.nrows()
                     if len(ref_rows) != nrows:
                         sys.exit(f"ERROR: mapping of {ms} does not match number of rows ({len(ref_rows)} != {nrows})")
-                    chunk_size = self.input_chunk_size(len(freq_idxs))
+                    chunk_size = min(self.input_chunk_size(len(freq_idxs)), nrows)
                     chunks = range(0, nrows, chunk_size)
                     print(f'Stacking in {len(chunks)} chunks')
+
+                    # Reused read buffers (getcolnp fills an existing array: no allocation + copy per chunk)
+                    weights_buf = np.empty((chunk_size, len(freq_idxs), 4), dtype=np.float32)
+                    data_buf = np.empty((chunk_size, len(freq_idxs), 4), dtype=np.complex64)
 
                     for n, start in enumerate(chunks):
                         print_progress_bar(n, len(chunks))
@@ -123,8 +127,9 @@ class Stack:
                         if not all_valid:
                             ref_row, conj = ref_row[valid], conj[valid]
 
-                        weights = t.getcol('WEIGHT_SPECTRUM', startrow=start, nrow=nrow)
-                        data = t.getcol(column, startrow=start, nrow=nrow)
+                        weights, data = weights_buf[:nrow], data_buf[:nrow]
+                        t.getcolnp('WEIGHT_SPECTRUM', weights, startrow=start, nrow=nrow)
+                        t.getcolnp(column, data, startrow=start, nrow=nrow)
                         if not all_valid:
                             weights, data = weights[valid], data[valid]
 
@@ -148,6 +153,7 @@ class Stack:
 
                         del data, weights
 
+                    del weights_buf, data_buf
                     print_progress_bar(len(chunks), len(chunks))
 
                 gc.collect()
