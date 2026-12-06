@@ -41,6 +41,18 @@ def parse_args():
     parser.add_argument('--time_res', type=float, help='Desired time resolution in seconds.')
     parser.add_argument('--resolution', type=float, help='Desired spatial resolution (if given, you also have to give --fov_diam).')
     parser.add_argument('--fov_diam', type=float, help='Desired field of view diameter in degrees. This is used to calculate the optimal time resolution.')
+    parser.add_argument('--bda', action='store_true',
+                        help='Baseline-dependent averaging (BDA) in time: shorter baselines are averaged over longer intervals, '
+                             'and output rows without data (or only fully flagged data) are not written. '
+                             'With --resolution and --fov_diam (recommended), the averaging factor per baseline follows from the '
+                             'time smearing limit (Bridle & Schwab 1999) at that resolution and field of view. '
+                             'Without them, the output time resolution is assumed to be optimal for the longest baseline, and a '
+                             'baseline of length B is averaged B_max/B times longer. '
+                             'BDA cannot be combined with --dysco_bitrate. '
+                             'The output MS has an irregular time grid: fine for WSClean, but not for tools that require a regular grid (e.g. DP3).')
+    parser.add_argument('--bda_max_interval', type=float, default=None,
+                        help='Maximum averaging interval in seconds for --bda (default: no limit, so the shortest baselines '
+                             'can be averaged over the full observation).')
     parser.add_argument('--dysco_bitrate', type=int, help='Dysco compression data bitrate.', default=None)
     parser.add_argument('--always_memmap', action='store_true', help='Use always memmap for DATA and WEIGHT_SPECTRUM storage (slower but less RAM cost).')
     parser.add_argument('--chunk_memory', type=float, help='Factor to reduce total available RAM, resulting in smaller chunks. For example required when running on a cluster '
@@ -50,7 +62,6 @@ def parse_args():
     parser.add_argument('--extra_cooldowns', action='store_true', help='Add extra 1-minute cooldown moments after intensive parallelisation (seems to magically help with intensive I/O jobs...).')
     parser.add_argument('--tmp', type=str, help='Temporary storage folder.', default='.')
     parser.add_argument('--ncpu', type=int, help='Maximum number of cpus (default is maximum available).', default=None)
-    parser.add_argument('--dp3_uvw', action='store_true', help='Make UVW coordinates with DP3 (typically less accurate).')
     parser.add_argument('--logfile', type=str, default='sva_log.txt', help='Path to the log file.')
     parser.add_argument('--skip_lofar_antenna_field', action='store_true', help='Skip putting LOFAR_ANTENNA_FIELD table in output SVA dataset. '
                                                                                 'This is for example needed when combining phased-up datasets that have outdated LOFAR_ANTENNA_FIELD tables.')
@@ -73,6 +84,9 @@ def main():
     else:
         cpucount = args.ncpu
     set_num_threads(cpucount)
+
+    if args.bda and args.dysco_bitrate is not None:
+        sys.exit("ERROR: --bda cannot be combined with --dysco_bitrate (Dysco compression with DP3 needs a regular time grid)")
 
     if len(args.msin)<2:
         sys.exit(f"ERROR: Need more than 1 ms, currently given: {' '.join(args.msin)}")
@@ -102,15 +116,16 @@ def main():
     # Make template
     t = Template(args.msin, args.msout, tmp_folder=args.tmp, ncpu=cpucount)
     t.make_template(overwrite=True, time_res=time_res, avg_factor=avg, dysco_bitrate=args.dysco_bitrate,
-                    DP3_uvw=args.dp3_uvw, skip_lofar_antenna_field=args.skip_lofar_antenna_field,
-                    write_uvw=args.make_only_template)  # stacking overwrites UVW
+                    skip_lofar_antenna_field=args.skip_lofar_antenna_field,
+                    write_uvw=args.make_only_template, bda=args.bda, resolution=args.resolution, fov_diam=args.fov_diam,
+                    bda_max_interval=args.bda_max_interval)  # stacking overwrites UVW
     print("\n############\nTemplate creation completed\n############")
 
     # Stack MS
     if not args.make_only_template:
         start_time = time()
         s = Stack(args.msin, args.msout, tmp_folder=args.tmp, chunkmem=args.chunk_memory, ncpu=cpucount)
-        s.stack_all(keep_DP3_uvw=args.dp3_uvw, safe_mem=args.always_memmap, extra_cooldowns=args.extra_cooldowns)
+        s.stack_all(safe_mem=args.always_memmap, extra_cooldowns=args.extra_cooldowns)
         elapsed_time = time() - start_time
         print(f"Elapsed time for stacking: {elapsed_time} seconds")
 

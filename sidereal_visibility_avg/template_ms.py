@@ -1,7 +1,6 @@
 from casacore.tables import table, default_ms, taql
 import numpy as np
 from os import path, makedirs, cpu_count, environ
-from os import system as run_command
 import sys
 from shutil import rmtree
 from concurrent.futures import ProcessPoolExecutor
@@ -9,10 +8,10 @@ import gc
 
 from .utils.mapping import Mapping
 from .utils.dysco import compress
-from .utils.arrays_and_lists import repeat_elements
 from .utils.file_handling import check_folder_exists
-from .utils.ms_info import same_phasedir, unique_station_list, n_baselines, make_ant_pairs, process_ms
+from .utils.ms_info import same_phasedir, unique_station_list, process_ms
 from .utils.lst import mjd_seconds_to_lst_seconds_single
+from .utils.bda import OutputLayout, baseline_lengths, bda_factors
 
 
 class Template:
@@ -172,38 +171,33 @@ class Template:
             tnew_station.putcol("FLAG_ROW", np.array([False] * len(lofar_names)))
             tnew_station.putcol("CLOCK_ID", np.array(clock, dtype=int))
 
-    def make_uvw(self, dysco_bitrate: int = None, DP3_uvw: bool = False, write_uvw: bool = True):
+    def make_uvw(self, dysco_bitrate: int = None, write_uvw: bool = True, uvw: np.ndarray = None):
         """
-        Make mapping from input MS to output MS and calculate UVW (nearest neighbour interpolation, or with DP3)
+        Make mapping from input MS to output MS and calculate UVW (nearest neighbour interpolation)
 
         :param:
             - dysco_bitrate: Dysco compression bit rate
-            - DP3_uvw: Use DP3 to calculate uvw
             - write_uvw: write interpolated UVW in template (not needed if stacking overwrites UVW)
+            - uvw: UVW from a mapping that was already made (BDA); then only compress and write UVW
         """
 
-        # Use DP3 to calculate UVW coordinates
-        if DP3_uvw:
-            cmd = f"DP3 msin={self.outname} msout={self.outname}.tmp steps=[up] up.type=upsample up.timestep=2 up.updateuvw=True"
+        if uvw is not None:
             if dysco_bitrate is not None:
-                cmd+=f" msout.storagemanager='dysco' msout.storagemanager.databitrate={dysco_bitrate}"
-            # turn off compressions
-            cmd+=" msout.uvwcompression=False msout.antennacompression=False msout.scalarflags=False"
-            cmd += f" && rm -rf {self.outname} && mv {self.outname}.tmp {self.outname}"
-            run_command(cmd)
-        elif dysco_bitrate is not None:
+                compress(self.outname, dysco_bitrate)
+            if write_uvw:
+                print("Put interpolated UVW in template")
+                with table(self.outname, readonly=False, ack=False) as T:
+                    T.putcol("UVW", uvw)
+            return
+
+        if dysco_bitrate is not None:
             compress(self.outname, dysco_bitrate)
 
-        template_uvw = None
-        if DP3_uvw:
-            with table(self.outname, ack=False) as T:
-                template_uvw = T.getcol("UVW")
-
         # LST mapping --> nearest neighbour UVW interpolation --> UVW mapping (see utils/mapping.py)
-        mapping = Mapping(self.mslist, self.outname, self.tmp_folder, self.time_lst_offset, ncpu=self.ncpu)
-        uvw = mapping.make_mapping(template_uvw=template_uvw)
+        mapping = Mapping(self.mslist, self.outname, self.tmp_folder, self.time_lst_offset, ncpu=self.ncpu, layout=self.layout)
+        uvw = mapping.make_mapping()
 
-        if not DP3_uvw and write_uvw:
+        if write_uvw:
             print("Put interpolated UVW in template")
             with table(self.outname, readonly=False, ack=False) as T:
                 T.putcol("UVW", uvw)
@@ -211,7 +205,8 @@ class Template:
         gc.collect()
 
     def make_template(self, overwrite: bool = True, time_res: int = None, avg_factor: float = 1, dysco_bitrate: int = None,
-                      DP3_uvw: bool = False, skip_lofar_antenna_field: bool = False, write_uvw: bool = True):
+                      skip_lofar_antenna_field: bool = False, write_uvw: bool = True,
+                      bda: bool = False, resolution: float = None, fov_diam: float = None, bda_max_interval: float = None):
         """
         Make template MS based on existing MS
 
@@ -220,10 +215,16 @@ class Template:
             - time_res: time resolution in seconds
             - avg_factor: averaging factor
             - dysco_bitrate: Dysco compression bit rate
-            - DP3_uvw: Use DP3 to calculate uvw
             - skip_lofar_antenna_field: Skip adding proper LOFAR_ANTENNA_FIELD
             - write_uvw: write interpolated UVW in template (not needed if stacking overwrites UVW)
+            - bda: baseline-dependent averaging in time
+            - resolution: imaging resolution in arcseconds (for BDA factors, together with fov_diam)
+            - fov_diam: field of view diameter in degrees (for BDA factors, together with resolution)
+            - bda_max_interval: maximum BDA averaging interval in seconds
         """
+
+        if bda and dysco_bitrate is not None:
+            sys.exit("ERROR: --bda cannot be combined with --dysco_bitrate (Dysco compression with DP3 needs a regular time grid)")
 
         if overwrite:
             if path.exists(self.outname):
@@ -263,18 +264,39 @@ class Template:
 
         # Make time axis for output MS
         if time_res is not None:
-            if DP3_uvw:
-                time_res*=2 # Because DP3 will upsample
             time_range = np.arange(min_t_lst + self.time_lst_offset,
                                    max_t_lst + self.time_lst_offset, time_res)
         else:
-            if DP3_uvw:
-                avg_factor/=2 # Because DP3 will upsample
             time_range = np.arange(min_t_lst + self.time_lst_offset,
                                    max_t_lst + self.time_lst_offset, min_dt/avg_factor)
 
-        baseline_count = n_baselines(len(self.station_info))
-        nrows = baseline_count*len(time_range)
+        # Output row layout (regular grid, or baseline-dependent averaging)
+        n_ant = len(self.station_info)
+        dt = time_range[1] - time_range[0] if len(time_range) > 1 else (time_res or min_dt / avg_factor)
+        lengths = baseline_lengths([sp[1] for sp in self.station_info], n_ant)
+        factors = None
+        if bda:
+            if resolution is not None and fov_diam is not None:
+                print(f"BDA factors for resolution {resolution} arcsec and field of view diameter {fov_diam} degrees")
+            else:
+                print(f"BDA factors assuming time resolution {dt:.2f} s is optimal for the longest baseline ({lengths.max() / 1e3:.2f} km)")
+            factors = bda_factors(lengths, dt, max_freq=np.max(self.channels), resolution=resolution,
+                                  fov_diam=fov_diam, max_interval=bda_max_interval)
+        self.layout = OutputLayout(time_range, dt, n_ant, factors)
+        self.layout.summary(lengths)
+
+        # BDA: make the mapping first, and only make output rows that receive data
+        uvw = None
+        if not self.layout.regular:
+            mapping = Mapping(self.mslist, self.outname, self.tmp_folder, self.time_lst_offset, ncpu=self.ncpu,
+                              layout=self.layout, ant_names=[sp[0] for sp in self.station_info])
+            uvw = mapping.make_mapping()
+            keep = mapping.compact()
+            uvw = uvw[keep]
+            self.layout = self.layout.subset(keep)
+            del mapping, keep
+            gc.collect()
+        nrows = self.layout.nrows
 
         # Take one ms for temp usage (to remove dysco, and modify)
         tmp_ms = self.mslist[0]
@@ -304,21 +326,29 @@ class Template:
             newdesc_data['ANTENNA2']['dataManagerType'] = 'StandardStMan'
             newdesc_data['ANTENNA2']['dataManagerGroup'] = 'StandardStMan'
 
+            if not self.layout.regular:
+                # TIME and INTERVAL change (almost) every row with BDA: IncrementalStMan becomes extremely slow
+                for col in ['TIME', 'TIME_CENTROID', 'INTERVAL', 'EXPOSURE']:
+                    newdesc_data[col]['dataManagerType'] = 'StandardStMan'
+                    newdesc_data[col]['dataManagerGroup'] = 'StandardStMan'
+
             newdesc_data.pop('_keywords_')
 
             # Make main table
             default_ms(self.outname, newdesc_data, dminfo)
             with table(self.outname, readonly=False, ack=False) as tnew:
                 tnew.addrows(nrows)
-                ant1, ant2 = make_ant_pairs(len(self.station_info), len(time_range))
-                t = repeat_elements(time_range, baseline_count)
-                tnew.putcol("TIME", t)
-                tnew.putcol("TIME_CENTROID", t)
-                tnew.putcol("ANTENNA1", ant1)
-                tnew.putcol("ANTENNA2", ant2)
-                tnew.putcol("EXPOSURE", np.full(nrows, np.diff(time_range)[0]))
-                tnew.putcol("FLAG_ROW", np.zeros(nrows, dtype=bool))
-                tnew.putcol("INTERVAL", np.full(nrows, np.diff(time_range)[0]))
+                chunk = 10_000_000
+                for start in range(0, nrows, chunk):
+                    nrow = min(chunk, nrows - start)
+                    t, ant1, ant2, interval = self.layout.columns(start, nrow)
+                    tnew.putcol("TIME", t, startrow=start, nrow=nrow)
+                    tnew.putcol("TIME_CENTROID", t, startrow=start, nrow=nrow)
+                    tnew.putcol("ANTENNA1", ant1, startrow=start, nrow=nrow)
+                    tnew.putcol("ANTENNA2", ant2, startrow=start, nrow=nrow)
+                    tnew.putcol("EXPOSURE", interval, startrow=start, nrow=nrow)
+                    tnew.putcol("INTERVAL", interval, startrow=start, nrow=nrow)
+                    tnew.putcol("FLAG_ROW", np.zeros(nrow, dtype=bool), startrow=start, nrow=nrow)
 
             # Add SPECTRAL_WINDOW info
             self.add_spectral_window_table()
@@ -339,4 +369,4 @@ class Template:
                     print(f"Error processing '{subtbl}': {e}")
 
         # Make UVW column
-        self.make_uvw(dysco_bitrate=dysco_bitrate, DP3_uvw=DP3_uvw, write_uvw=write_uvw)
+        self.make_uvw(dysco_bitrate=dysco_bitrate, write_uvw=write_uvw, uvw=uvw)

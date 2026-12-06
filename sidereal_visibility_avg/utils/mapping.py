@@ -7,6 +7,7 @@ from casacore.tables import table
 from scipy.spatial import cKDTree
 
 from .lst import mjd_seconds_to_lst_seconds
+from .bda import OutputLayout
 
 REF_ROW_FILE = 'ref_row.npy'
 CONJ_FILE = 'conj.npy'
@@ -73,9 +74,12 @@ class Mapping:
         - time_lst_offset: offset that converts LST seconds to output TIME
         - ncpu: number of threads for the nearest neighbour search
         - chunk_rows: number of input rows read at once
+        - layout: OutputLayout of the template (needed for baseline-dependent averaging; if None a regular grid is assumed)
+        - ant_names: output antenna names; with layout, the mapping is made without reading the template
+                     (the template main table does not need to exist yet)
     """
 
-    def __init__(self, mslist, outname, tmp_folder, time_lst_offset, ncpu=1, chunk_rows=4_000_000):
+    def __init__(self, mslist, outname, tmp_folder, time_lst_offset, ncpu=1, chunk_rows=4_000_000, layout=None, ant_names=None):
         self.mslist = mslist
         self.outname = outname
         self.tmp_folder = tmp_folder
@@ -83,18 +87,32 @@ class Mapping:
         self.ncpu = ncpu
         self.chunk_rows = chunk_rows
 
-        with table(path.join(outname, 'ANTENNA'), ack=False) as ants:
-            self.ref_names = list(ants.getcol('NAME'))
+        if ant_names is not None and layout is not None:
+            self.ref_names = list(ant_names)
+        else:
+            with table(path.join(outname, 'ANTENNA'), ack=False) as ants:
+                self.ref_names = list(ants.getcol('NAME'))
         self.n_ant = len(self.ref_names)
         self.n_bl = self.n_ant * (self.n_ant - 1) // 2
         self.name_to_id = {n: i for i, n in enumerate(self.ref_names)}
 
-        with table(outname, ack=False) as T:
-            self.nrows_out = T.nrows()
-            # TIME is regular: first n_bl rows have the first time, etc.
-            self.ref_time = T.getcol('TIME', startrow=0, nrow=self.nrows_out, rowincr=self.n_bl)
-        if self.n_bl * len(self.ref_time) != self.nrows_out:
-            raise ValueError(f"Unexpected output layout: {self.nrows_out} rows != {self.n_bl} baselines x {len(self.ref_time)} times")
+        if ant_names is not None and layout is not None:
+            self.nrows_out = layout.nrows
+        else:
+            with table(outname, ack=False) as T:
+                self.nrows_out = T.nrows()
+                if layout is None:
+                    # TIME is regular: first n_bl rows have the first time, etc.
+                    ref_time = T.getcol('TIME', startrow=0, nrow=self.nrows_out, rowincr=self.n_bl)
+                    dt = np.diff(ref_time)[0] if len(ref_time) > 1 else T.getcell('INTERVAL', 0)
+                    layout = OutputLayout(ref_time, dt, self.n_ant)
+        if layout.keep is not None:
+            raise ValueError("Mapping needs the full output layout, not a subset")
+        if layout.n_ant != self.n_ant or layout.nrows != self.nrows_out:
+            raise ValueError(f"Unexpected output layout: {self.nrows_out} rows and {self.n_ant} antennas in {outname}, "
+                             f"layout has {layout.nrows} rows and {layout.n_ant} antennas")
+        self.layout = layout
+        self.ref_time = layout.ref_time
 
     def _antenna_map(self, ms):
         """Map input antenna IDs to output antenna IDs (by name)"""
@@ -114,24 +132,22 @@ class Mapping:
         lst = mjd_seconds_to_lst_seconds(t.getcol('TIME', startrow=start, nrow=nrow)) + self.time_lst_offset
         time_idx = nearest_index(self.ref_time, lst)
 
-        ref_row = time_idx * self.n_bl + baseline_index(lo, np.where(lo == hi, lo + 1, hi), self.n_ant)
-        ref_row[lo == hi] = -1  # no auto-correlations in output
+        auto = lo == hi
+        bl = baseline_index(np.where(auto, 0, lo), np.where(auto, 1, hi), self.n_ant)
+        ref_row = self.layout.rows(bl, time_idx)
+        ref_row[auto] = -1  # no auto-correlations in output
 
         uvw = t.getcol('UVW', startrow=start, nrow=nrow)
         uvw[conj] *= -1  # orient as output baseline (ANTENNA1 < ANTENNA2)
 
         return ref_row, conj, lst, uvw
 
-    def make_mapping(self, template_uvw=None):
+    def make_mapping(self):
         """
         Make mapping:
             1) Map every input row to the output row with the same baseline and nearest LST time.
-            2) Output UVW = UVW of the input row that is closest in time (nearest neighbour interpolation),
-               unless template_uvw is given (e.g. from DP3).
+            2) Output UVW = UVW of the input row that is closest in time (nearest neighbour interpolation).
             3) Re-map every input row to the output row of the same baseline with the nearest UV coordinates.
-
-        :param:
-            - template_uvw: optional UVW of the template (shape (nrows_out, 3)); if None it is interpolated
 
         :return:
             - output UVW (nrows_out, 3), rows without data are 0
@@ -163,7 +179,7 @@ class Mapping:
                     if valid.any():
                         max_uv = max(max_uv, float(np.nanmax(np.abs(uvw[valid, :2]))))
                     rows = ref_row[valid]
-                    dt = np.abs(lst[valid] - self.ref_time[rows // self.n_bl])
+                    dt = np.abs(lst[valid] - self.layout.time_of(rows))
                     _update_nearest_in_time(rows, dt, np.ascontiguousarray(uvw[valid]), best_dt, uvw_ref)
                 ref_rows.flush()
                 conjs.flush()
@@ -171,14 +187,12 @@ class Mapping:
 
         candidates = np.flatnonzero(np.isfinite(best_dt))  # output rows that receive data
         del best_dt
-        if template_uvw is not None:
-            uvw_ref = np.asarray(template_uvw, dtype=np.float64)
 
         # 3) UVW mapping: nearest output UV point of the same baseline.
         # One KD-tree for all baselines: separate baselines with a large offset in a third coordinate.
         print('\nMake final UVW mapping to output dataset')
         cand_uv = uvw_ref[candidates, :2]
-        cand_bl = (candidates % self.n_bl).astype(np.float64)
+        cand_bl = self.layout.baseline_of(candidates).astype(np.float64)
         max_uv = max(max_uv, float(np.nanmax(np.abs(cand_uv))) if len(cand_uv) else 0.0)
         offset = 10.0 * max_uv  # larger than any UV distance within a baseline
         tree = cKDTree(np.c_[cand_uv, cand_bl * offset])
@@ -195,10 +209,10 @@ class Mapping:
                     valid = ref_row >= 0
                     uvw = t.getcol('UVW', startrow=start, nrow=nrow)[valid]
                     uvw[conjs[start:start + nrow][valid]] *= -1
-                    bl = ref_row[valid] % self.n_bl
+                    bl = self.layout.baseline_of(ref_row[valid])
                     _, k = tree.query(np.c_[uvw[:, :2], bl * offset], workers=self.ncpu)
                     new_rows = candidates[k]
-                    if np.any(new_rows % self.n_bl != bl):
+                    if np.any(self.layout.baseline_of(new_rows) != bl):
                         raise RuntimeError("UVW mapping matched a different baseline (should not happen)")
                     ref_row[valid] = new_rows
                     ref_rows[start:start + nrow] = ref_row
@@ -206,6 +220,68 @@ class Mapping:
             del ref_rows
 
         return uvw_ref
+
+    def _drop_zero_weight_rows(self, ms, ref_rows):
+        """
+        Unmap input rows without any weight (all WEIGHT_SPECTRUM == 0, e.g. fully flagged): they add nothing to the
+        weighted average, so they should not create output rows. Returns the number of unmapped rows.
+        """
+
+        n_drop = 0
+        with table(ms, ack=False) as t:
+            nchan = t.getcell('WEIGHT_SPECTRUM', 0).shape[0] if t.nrows() else 1
+            chunk = max(1000, 2**28 // (nchan * 4 * 4))  # ~256 MB of weights per read
+            for start in range(0, t.nrows(), chunk):
+                nrow = min(chunk, t.nrows() - start)
+                r = np.array(ref_rows[start:start + nrow])
+                no_weight = ~(t.getcol('WEIGHT_SPECTRUM', startrow=start, nrow=nrow) > 0).any(axis=(1, 2))
+                drop = no_weight & (r >= 0)
+                if drop.any():
+                    r[drop] = -1
+                    ref_rows[start:start + nrow] = r
+                    n_drop += int(drop.sum())
+        return n_drop
+
+    def compact(self, drop_zero_weight=True):
+        """
+        Remove output rows that receive no data: renumber the mapping files to the used rows only.
+
+        :param:
+            - drop_zero_weight: also remove output rows that only receive input rows without weight (fully flagged)
+
+        :return:
+            - keep: sorted rows of the full layout that receive data (new output row n = keep[n])
+        """
+
+        used = np.zeros(self.nrows_out, dtype=bool)
+        for ms in self.mslist:
+            mode = 'r+' if drop_zero_weight else 'r'
+            ref_rows = np.load(path.join(mapping_folder(self.tmp_folder, ms), REF_ROW_FILE), mmap_mode=mode)
+            if drop_zero_weight:
+                n_drop = self._drop_zero_weight_rows(ms, ref_rows)
+                ref_rows.flush()
+                print(f"{ms}: {n_drop} input rows without weight (fully flagged) are not mapped")
+            for start in range(0, len(ref_rows), self.chunk_rows):
+                r = np.asarray(ref_rows[start:start + self.chunk_rows])
+                used[r[r >= 0]] = True
+            del ref_rows
+        keep = np.flatnonzero(used)
+        del used
+
+        new_index = np.full(self.nrows_out, -1, dtype=np.int64)
+        new_index[keep] = np.arange(len(keep), dtype=np.int64)
+        for ms in self.mslist:
+            ref_rows = np.load(path.join(mapping_folder(self.tmp_folder, ms), REF_ROW_FILE), mmap_mode='r+')
+            for start in range(0, len(ref_rows), self.chunk_rows):
+                r = np.array(ref_rows[start:start + self.chunk_rows])
+                valid = r >= 0
+                r[valid] = new_index[r[valid]]
+                ref_rows[start:start + self.chunk_rows] = r
+            ref_rows.flush()
+            del ref_rows
+
+        print(f"Remove output rows without data: {self.nrows_out} --> {len(keep)} rows")
+        return keep
 
 
 def read_mapping(tmp_folder, ms):

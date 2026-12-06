@@ -74,21 +74,19 @@ class Stack:
         self.T.putcol('UVW', uvw)
 
 
-    def stack_all(self, column: str = 'DATA', keep_DP3_uvw: bool = False, safe_mem: bool = False, extra_cooldowns: bool = False):
+    def stack_all(self, column: str = 'DATA', safe_mem: bool = False, extra_cooldowns: bool = False):
         """
         Stack all MS (weighted average with WEIGHT_SPECTRUM).
         Every input MS is read once (UVW, WEIGHT_SPECTRUM and DATA together), by parallel reader processes.
 
         :param:
             - column: column name (currently only DATA)
-            - keep_DP3_uvw: keep DP3 UVW, no weighted average
             - safe_mem: limit RAM usage
             - extra_cooldowns: sleep 1 minute after each MS
         """
 
         if column != 'DATA':
             sys.exit("ERROR: Only column 'DATA' allowed (for now)")
-        stack_uvw = not keep_DP3_uvw
 
         with table(path.abspath(self.outname), readonly=False, ack=False) as self.T:
             nrows_out = self.T.nrows()
@@ -96,9 +94,8 @@ class Stack:
             # Accumulators (memmap if too large for RAM)
             data_sum, _ = get_data_arrays('DATA', nrows_out, self.freq_len, always_memmap=safe_mem, tmp_folder=self.tmp_folder)
             weight_sum, _ = get_data_arrays('WEIGHT_SPECTRUM', nrows_out, self.freq_len, always_memmap=safe_mem, tmp_folder=self.tmp_folder)
-            if stack_uvw:
-                uvw_sum = np.zeros((nrows_out, 3), dtype=np.float64)
-                uvw_weight = np.zeros((nrows_out, 1), dtype=np.float64)
+            uvw_sum = np.zeros((nrows_out, 3), dtype=np.float64)
+            uvw_weight = np.zeros((nrows_out, 1), dtype=np.float64)
 
             # Chunks of all input MS (read in parallel by ChunkReader, accumulated in a fixed order)
             info = {}
@@ -113,7 +110,7 @@ class Stack:
                 print(f"{ms}: {nrows} rows, {int(np.sum(conjs))} with reversed baseline (conjugate DATA, swap XY/YX, negate UVW)")
                 info[path.abspath(ms)] = (freq_idxs, ref_rows, conjs, nrows)
 
-            columns = ['WEIGHT_SPECTRUM', column] + (['UVW'] if stack_uvw else [])
+            columns = ['WEIGHT_SPECTRUM', column, 'UVW']
             max_chan = max(len(v[0]) for v in info.values())
             total_rows = sum(v[3] for v in info.values())
             chunk_size = self.input_chunk_size(columns, max_chan, total_rows)
@@ -129,8 +126,7 @@ class Stack:
                 freq_idxs, ref_rows, conjs, _ = info[ms]
                 stack_chunk(data_sum, weight_sum, np.asarray(ref_rows[start:start + nrow]), np.asarray(conjs[start:start + nrow]),
                             freq_idxs, arrays[column], arrays['WEIGHT_SPECTRUM'],
-                            uvw_sum=uvw_sum if stack_uvw else None, uvw_weight=uvw_weight if stack_uvw else None,
-                            uvw=arrays['UVW'] if stack_uvw else None)
+                            uvw_sum=uvw_sum, uvw_weight=uvw_weight, uvw=arrays['UVW'])
                 del arrays
 
                 if last_task[ms] == n:  # finished this MS
@@ -146,13 +142,12 @@ class Stack:
             chunk_size = self.output_chunk_size()
             chunks = range(0, nrows_out, chunk_size)
 
-            if stack_uvw:
-                print('\nPut column UVW')
-                uvw_weight[uvw_weight == 0] = 1
-                uvw_sum /= uvw_weight
-                uvw_sum[uvw_sum != uvw_sum] = 0.
-                self.T.putcol('UVW', uvw_sum)
-                del uvw_sum, uvw_weight
+            print('\nPut column UVW')
+            uvw_weight[uvw_weight == 0] = 1
+            uvw_sum /= uvw_weight
+            uvw_sum[uvw_sum != uvw_sum] = 0.
+            self.T.putcol('UVW', uvw_sum)
+            del uvw_sum, uvw_weight
 
             print('\nPut columns WEIGHT_SPECTRUM, FLAG and DATA')
             for n, startp in enumerate(chunks):
