@@ -190,20 +190,21 @@ def smearing_report(mslist, outname, tmp_folder, plot=None, max_distance=1.25, l
     curves = smearing_curves(sample, dec, grid)
     distances = smearing_distances(sample, dec, levels, grid, curves)
 
-    print(f"\n==== Expected smearing ====\n"
-          f"Distance from the phase centre where the peak flux of a point source drops to the given fraction "
-          f"(natural weighting, mean over position angles, from {len(sample[0])} input rows; "
-          f"primary beam and ionosphere not included).\n"
-          f"{'peak flux':>9} {'distance':>20} {'time':>7} {'bandwidth':>10} {'sva':>9}")
     finite = np.isfinite(distances)
     components = np.full((len(levels), 4), np.nan)
     if finite.any():
         components[finite] = smearing_curves(sample, dec, distances[finite])
+    lines = [f"\n==== Expected smearing ====",
+             f"Distance from the phase centre where the peak flux of a point source drops to the given fraction "
+             f"(natural weighting, mean over position angles, from {len(sample[0])} input rows; "
+             f"primary beam and ionosphere not included).",
+             f"{'peak flux':>9} {'distance':>20} {'time':>7} {'bandwidth':>10} {'sva':>9}"]
     for level, r, (t, b, st, _) in zip(levels, distances, components):
         if np.isfinite(r):
-            print(f"{level:9.2f} {r:8.3f} deg ({r * 60:6.1f}') {t:7.3f} {b:10.3f} {st:9.3f}")
+            lines.append(f"{level:9.2f} {r:8.3f} deg ({r * 60:6.1f}') {t:7.3f} {b:10.3f} {st:9.3f}")
         else:
-            print(f"{level:9.2f}  > 10 deg")
+            lines.append(f"{level:9.2f}  > 10 deg")
+    print("\n".join(lines))  # one print: the logger adds no timestamps to the table rows
 
     if plot is not None:
         if plt is None:
