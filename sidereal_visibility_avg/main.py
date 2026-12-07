@@ -5,10 +5,10 @@ LOFAR SIDEREAL VISIBILITY AVERAGER (see https://arxiv.org/pdf/2501.07374)
 import sys
 from time import time, sleep
 from argparse import ArgumentParser
-from shutil import rmtree
+from shutil import rmtree, move
 from multiprocessing import cpu_count
 from numba import set_num_threads
-from os import environ
+from os import environ, makedirs, path
 
 # First, extract --logfile early
 def get_logfile_name():
@@ -36,35 +36,36 @@ def parse_args():
     """
 
     parser = ArgumentParser(description='Sidereal visibility averaging')
-    parser.add_argument('msin', nargs='+', help='Measurement sets to combine.')
+    parser.add_argument('msin', nargs='+', help='Input Measurement sets.')
     parser.add_argument('--msout', type=str, default='sva_output.ms', help='Measurement set output name.')
-    parser.add_argument('--time_res', type=float, help='Desired time resolution in seconds.')
+    parser.add_argument('--time_res', type=float, help='Output time resolution in seconds.')
     parser.add_argument('--resolution', type=float, help='Desired spatial resolution (if given, you also have to give --fov_diam).')
     parser.add_argument('--fov_diam', type=float, help='Desired field of view diameter in degrees. This is used to calculate the optimal time resolution.')
     parser.add_argument('--bda', action='store_true',
-                        help='Baseline-dependent averaging (BDA) in time: shorter baselines are averaged over longer intervals, '
-                             'and output rows without data (or only fully flagged data) are not written. '
-                             'With --resolution and --fov_diam (recommended), the averaging factor per baseline follows from the '
-                             'time smearing limit (Bridle & Schwab 1999) at that resolution and field of view. '
+                        help='Baseline-dependent averaging (BDA; time only): shorter baselines are averaged over longer intervals, '
+                             'and output rows without data. With --resolution and --fov_diam, the averaging factor '
+                             'per baseline follows from the time smearing limit (Bridle & Schwab 1999) at that resolution and field of view. '
                              'Without them, the output time resolution is assumed to be optimal for the longest baseline, and a '
-                             'baseline of length B is averaged B_max/B times longer. '
-                             'BDA cannot be combined with --dysco_bitrate. '
-                             'The output MS has an irregular time grid: fine for WSClean, but not for tools that require a regular grid (e.g. DP3).')
+                             'baseline of length B is averaged B_max/B times longer. The output MS has an irregular time grid with gaps, '
+                             'which is fine for WSClean, but not for tools that require a regular grid (e.g. DP3).')
     parser.add_argument('--bda_max_interval', type=float, default=None,
                         help='Maximum averaging interval in seconds for --bda (default: no limit, so the shortest baselines '
                              'can be averaged over the full observation).')
     parser.add_argument('--dysco_bitrate', type=int, help='Dysco compression data bitrate.', default=None)
-    parser.add_argument('--always_memmap', action='store_true', help='Use always memmap for DATA and WEIGHT_SPECTRUM storage (slower but less RAM cost).')
+    parser.add_argument('--low_memory', action='store_true', help='Limit RAM usage during stacking: the output is stacked in smaller blocks of output rows '
+                             '(input rows are read per block, so this can be slower).')
     parser.add_argument('--chunk_memory', type=float, help='Factor to reduce total available RAM, resulting in smaller chunks. For example required when running on a cluster '
                                                            'where psutil.virtual_memory() returns RAM on entire node while running a job with just a few cores.', default=1.)
     parser.add_argument('--make_only_template', action='store_true', help='Stop after making empty template.')
     parser.add_argument('--keep_mapping', action='store_true', help='Do not remove mapping files (useful for debugging).')
-    parser.add_argument('--extra_cooldowns', action='store_true', help='Add extra 1-minute cooldown moments after intensive parallelisation (seems to magically help with intensive I/O jobs...).')
-    parser.add_argument('--tmp', type=str, help='Temporary storage folder.', default='.')
+    parser.add_argument('--tmp', type=str, help='Temporary storage folder for the mapping files (about 5 bytes per input row; '
+                                                'during the mapping temporarily 16 bytes more if the UV coordinates do not fit in RAM).', default='.')
+    parser.add_argument('--use_tmp_for_ms', action='store_true', help='Make the output MS in --tmp and move it to --msout at the end. '
+                                            'Useful when --tmp is a fast local disk and --msout is on a slow (network) file system.')
     parser.add_argument('--ncpu', type=int, help='Maximum number of cpus (default is maximum available).', default=None)
     parser.add_argument('--logfile', type=str, default='sva_log.txt', help='Path to the log file.')
     parser.add_argument('--skip_lofar_antenna_field', action='store_true', help='Skip putting LOFAR_ANTENNA_FIELD table in output SVA dataset. '
-                                                                                'This is for example needed when combining phased-up datasets that have outdated LOFAR_ANTENNA_FIELD tables.')
+                                                'This is for example needed when combining phased-up datasets that have outdated LOFAR_ANTENNA_FIELD tables.')
 
     return parser.parse_args()
 
@@ -118,14 +119,16 @@ def main():
     t.make_template(overwrite=True, time_res=time_res, avg_factor=avg, dysco_bitrate=args.dysco_bitrate,
                     skip_lofar_antenna_field=args.skip_lofar_antenna_field,
                     write_uvw=args.make_only_template, bda=args.bda, resolution=args.resolution, fov_diam=args.fov_diam,
-                    bda_max_interval=args.bda_max_interval)  # stacking overwrites UVW
+                    bda_max_interval=args.bda_max_interval,
+                    ms_folder=args.tmp if args.use_tmp_for_ms else None)  # stacking overwrites UVW
+    work_ms = t.outname  # working copy in --tmp with --use_tmp_for_ms, otherwise --msout
     print("\n############\nTemplate creation completed\n############")
 
     # Stack MS
     if not args.make_only_template:
         start_time = time()
-        s = Stack(args.msin, args.msout, tmp_folder=args.tmp, chunkmem=args.chunk_memory, ncpu=cpucount)
-        s.stack_all(safe_mem=args.always_memmap, extra_cooldowns=args.extra_cooldowns)
+        s = Stack(args.msin, work_ms, tmp_folder=args.tmp, chunkmem=args.chunk_memory, ncpu=cpucount)
+        s.stack_all(low_memory=args.low_memory)
         elapsed_time = time() - start_time
         print(f"Elapsed time for stacking: {elapsed_time} seconds")
 
@@ -135,7 +138,17 @@ def main():
     clean_binary_files(args.tmp)
 
     # Insert MS history from SVA
-    insert_history(args.msout, parse_input_args(args))
+    insert_history(work_ms, parse_input_args(args))
+
+    # Move output MS from --tmp to --msout
+    if work_ms != args.msout:
+        start_time = time()
+        print(f"Move {work_ms} --> {args.msout}")
+        if check_folder_exists(args.msout):
+            rmtree(args.msout)
+        makedirs(path.dirname(path.abspath(args.msout)), exist_ok=True)
+        move(work_ms, args.msout)
+        print(f"Elapsed time for moving output MS: {time() - start_time} seconds")
 
 
 if __name__ == '__main__':

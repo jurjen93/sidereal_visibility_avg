@@ -177,11 +177,11 @@ def get_data_arrays(column: str = 'DATA', nrows: int = None, freq_len: int = Non
         - weights: weights corresponding to new data array (empty array with correct shape)
     """
 
-    tmpfilename = tmp_folder+column.lower() + '.tmp.dat'
-    tmpfilename_weights = tmp_folder+column.lower() + '_weights.tmp.dat'
-
     if tmp_folder[-1] != '/':
         tmp_folder += '/'
+
+    tmpfilename = tmp_folder+column.lower() + '.tmp.dat'
+    tmpfilename_weights = tmp_folder+column.lower() + '_weights.tmp.dat'
 
     if column in ['UVW']:
         weights_shape = (nrows, 3)

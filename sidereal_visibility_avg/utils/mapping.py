@@ -1,7 +1,8 @@
-from os import path, makedirs
+from os import path, makedirs, remove
 from shutil import rmtree
 
 import numpy as np
+import psutil
 from numba import njit
 from casacore.tables import table
 from scipy.spatial import cKDTree
@@ -11,6 +12,7 @@ from .bda import OutputLayout
 
 REF_ROW_FILE = 'ref_row.npy'
 CONJ_FILE = 'conj.npy'
+UV_FILE = 'uv.npy'  # temporary (only if it does not fit in RAM): oriented input UV, so that step 3 does not read UVW again
 
 
 def mapping_folder(tmp_folder, ms):
@@ -113,6 +115,8 @@ class Mapping:
                              f"layout has {layout.nrows} rows and {layout.n_ant} antennas")
         self.layout = layout
         self.ref_time = layout.ref_time
+        # ref_row files: int32 (4 bytes per input row) unless the output has too many rows
+        self.row_dtype = np.int32 if self.nrows_out < np.iinfo(np.int32).max else np.int64
 
     def _antenna_map(self, ms):
         """Map input antenna IDs to output antenna IDs (by name)"""
@@ -158,6 +162,8 @@ class Mapping:
         max_uv = 1.0
 
         # 1+2) LST mapping and nearest-in-time UVW
+        uv_in = {}  # oriented input UV per MS: in RAM if it fits, otherwise a temporary file in the mapping folder
+        uv_budget = psutil.virtual_memory().available / 4
         for ms in self.mslist:
             print(f'\nMapping: {ms}')
             folder = mapping_folder(self.tmp_folder, ms)
@@ -168,13 +174,19 @@ class Mapping:
             ant_map = self._antenna_map(ms)
             with table(ms, ack=False) as t:
                 nrows = t.nrows()
-                ref_rows = np.lib.format.open_memmap(path.join(folder, REF_ROW_FILE), mode='w+', dtype=np.int64, shape=(nrows,))
+                ref_rows = np.lib.format.open_memmap(path.join(folder, REF_ROW_FILE), mode='w+', dtype=self.row_dtype, shape=(nrows,))
                 conjs = np.lib.format.open_memmap(path.join(folder, CONJ_FILE), mode='w+', dtype=bool, shape=(nrows,))
+                if nrows * 16 <= uv_budget:
+                    uvs = np.empty((nrows, 2), dtype=np.float64)
+                    uv_budget -= nrows * 16
+                else:
+                    uvs = np.lib.format.open_memmap(path.join(folder, UV_FILE), mode='w+', dtype=np.float64, shape=(nrows, 2))
                 for start in range(0, nrows, self.chunk_rows):
                     nrow = min(self.chunk_rows, nrows - start)
                     ref_row, conj, lst, uvw = self._read_chunk(t, ant_map, start, nrow)
                     ref_rows[start:start + nrow] = ref_row
                     conjs[start:start + nrow] = conj
+                    uvs[start:start + nrow] = uvw[:, :2]
                     valid = ref_row >= 0
                     if valid.any():
                         max_uv = max(max_uv, float(np.nanmax(np.abs(uvw[valid, :2]))))
@@ -183,7 +195,10 @@ class Mapping:
                     _update_nearest_in_time(rows, dt, np.ascontiguousarray(uvw[valid]), best_dt, uvw_ref)
                 ref_rows.flush()
                 conjs.flush()
-                del ref_rows, conjs
+                if isinstance(uvs, np.memmap):
+                    uvs.flush()
+                uv_in[ms] = uvs
+                del ref_rows, conjs, uvs
 
         candidates = np.flatnonzero(np.isfinite(best_dt))  # output rows that receive data
         del best_dt
@@ -200,24 +215,25 @@ class Mapping:
         for ms in self.mslist:
             folder = mapping_folder(self.tmp_folder, ms)
             ref_rows = np.load(path.join(folder, REF_ROW_FILE), mmap_mode='r+')
-            conjs = np.load(path.join(folder, CONJ_FILE), mmap_mode='r')
-            with table(ms, ack=False) as t:
-                nrows = t.nrows()
-                for start in range(0, nrows, self.chunk_rows):
-                    nrow = min(self.chunk_rows, nrows - start)
-                    ref_row = np.array(ref_rows[start:start + nrow])
-                    valid = ref_row >= 0
-                    uvw = t.getcol('UVW', startrow=start, nrow=nrow)[valid]
-                    uvw[conjs[start:start + nrow][valid]] *= -1
-                    bl = self.layout.baseline_of(ref_row[valid])
-                    _, k = tree.query(np.c_[uvw[:, :2], bl * offset], workers=self.ncpu)
-                    new_rows = candidates[k]
-                    if np.any(self.layout.baseline_of(new_rows) != bl):
-                        raise RuntimeError("UVW mapping matched a different baseline (should not happen)")
-                    ref_row[valid] = new_rows
-                    ref_rows[start:start + nrow] = ref_row
+            uvs = uv_in.pop(ms)  # already oriented as output baseline
+            nrows = len(ref_rows)
+            for start in range(0, nrows, self.chunk_rows):
+                nrow = min(self.chunk_rows, nrows - start)
+                ref_row = np.array(ref_rows[start:start + nrow])
+                valid = ref_row >= 0
+                uv = uvs[start:start + nrow][valid]
+                bl = self.layout.baseline_of(ref_row[valid])
+                _, k = tree.query(np.c_[uv, bl * offset], workers=self.ncpu)
+                new_rows = candidates[k]
+                if np.any(self.layout.baseline_of(new_rows) != bl):
+                    raise RuntimeError("UVW mapping matched a different baseline (should not happen)")
+                ref_row[valid] = new_rows
+                ref_rows[start:start + nrow] = ref_row
             ref_rows.flush()
-            del ref_rows
+            on_disk = isinstance(uvs, np.memmap)
+            del ref_rows, uvs
+            if on_disk:
+                remove(path.join(folder, UV_FILE))
 
         return uvw_ref
 

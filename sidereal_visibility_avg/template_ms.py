@@ -1,8 +1,8 @@
 from casacore.tables import table, default_ms, taql
 import numpy as np
-from os import path, makedirs, cpu_count, environ
+from os import path, makedirs, cpu_count, environ, stat
 import sys
-from shutil import rmtree
+from shutil import rmtree, disk_usage
 from concurrent.futures import ProcessPoolExecutor
 import gc
 
@@ -28,7 +28,8 @@ class Template:
         if type(msin)!=list:
             sys.exit("ERROR: input needs to be a list of MS.")
         self.mslist = msin
-        self.outname = outname
+        self.outname = outname  # where the output MS is made (can become a working copy, see use_ms_folder)
+        self.final_outname = outname
 
         # Time offset to sidereal day from output MS
         self._time_lst_offset = None
@@ -204,9 +205,43 @@ class Template:
 
         gc.collect()
 
+    def output_size(self, nrows):
+        """Estimated size of the output MS in bytes (DATA, WEIGHT_SPECTRUM, FLAG per channel, other columns per row)"""
+
+        return nrows * (self.chan_num * 4 * (8 + 4 + 1) + 200)
+
+    def use_ms_folder(self, ms_folder, nrows):
+        """
+        Make the output MS in ms_folder (fast local disk) instead of at its final location, if there is enough space.
+        self.outname then points to the working copy; move it to self.final_outname when finished (see main).
+        """
+
+        work = path.join(ms_folder, path.basename(path.normpath(self.final_outname)))
+        if path.abspath(work) == path.abspath(self.final_outname):
+            print(f"--use_tmp_for_ms: output MS is already in {ms_folder}")
+            return
+        needed = 1.1 * self.output_size(nrows)
+        free = disk_usage(ms_folder).free
+        if needed > free:
+            print(f"WARNING: --use_tmp_for_ms: not enough space in {ms_folder} (output MS needs ~{needed / 1e9:.1f} GB, "
+                  f"{free / 1e9:.1f} GB free) --> make the output MS directly in {self.final_outname}")
+            return
+        out_dir = path.dirname(path.abspath(self.final_outname))
+        while not path.exists(out_dir):  # output folder can be made later: compare with the first existing parent
+            out_dir = path.dirname(out_dir)
+        if stat(ms_folder).st_dev == stat(out_dir).st_dev:
+            print(f"NOTE: --use_tmp_for_ms: {ms_folder} is on the same file system as {out_dir}, this gives no speed up")
+        if path.exists(work):
+            print(f"Remove old working copy {work}")
+            rmtree(work)
+        print(f"Make output MS in {work} (~{needed / 1e9:.1f} GB needed, {free / 1e9:.1f} GB free), "
+              f"it is moved to {self.final_outname} when finished")
+        self.outname = work
+
     def make_template(self, overwrite: bool = True, time_res: int = None, avg_factor: float = 1, dysco_bitrate: int = None,
                       skip_lofar_antenna_field: bool = False, write_uvw: bool = True,
-                      bda: bool = False, resolution: float = None, fov_diam: float = None, bda_max_interval: float = None):
+                      bda: bool = False, resolution: float = None, fov_diam: float = None, bda_max_interval: float = None,
+                      ms_folder: str = None):
         """
         Make template MS based on existing MS
 
@@ -221,6 +256,8 @@ class Template:
             - resolution: imaging resolution in arcseconds (for BDA factors, together with fov_diam)
             - fov_diam: field of view diameter in degrees (for BDA factors, together with resolution)
             - bda_max_interval: maximum BDA averaging interval in seconds
+            - ms_folder: make the output MS in this folder (e.g. fast local disk) if there is enough space;
+                         self.outname is then the working copy, which has to be moved to self.final_outname
         """
 
         if bda and dysco_bitrate is not None:
@@ -297,6 +334,9 @@ class Template:
             del mapping, keep
             gc.collect()
         nrows = self.layout.nrows
+        print(f"Estimated size of the output MS: {self.output_size(nrows) / 1e9:.1f} GB")
+        if ms_folder is not None:
+            self.use_ms_folder(ms_folder, nrows)
 
         # Take one ms for temp usage (to remove dysco, and modify)
         tmp_ms = self.mslist[0]
