@@ -4,7 +4,7 @@ import time
 def parse_input_args(namespace):
     return [f"{k}={repr(v)}" for k, v in vars(namespace).items()]
 
-def insert_history(ms_path, parameters=[], message='parameters', app='SVA', appver='2.0.0', origin='SVA (https://github.com/jurjen93/sidereal_visibility_avg)'):
+def insert_history(ms_path, parameters=[], message='parameters', app='SVA', appver='4.0.0', origin='SVA (https://github.com/jurjen93/sidereal_visibility_avg)'):
     """
     Insert history in MeasurementSet
 

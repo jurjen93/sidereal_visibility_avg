@@ -1,6 +1,5 @@
 from shutil import rmtree, move
 from glob import glob
-from os import system as run_command
 from casacore.tables import table
 from os import path, remove
 from .mapping import mapping_folder
@@ -28,11 +27,7 @@ def clean_binary_files(folder):
         folder += '/'
 
     for b in glob(folder+'*.tmp.dat'):
-        run_command(f'rm {b}')
-
-    if len(glob("*.tmp.dat"))>0:
-        for b in glob("*.tmp.dat"):
-            run_command(f'rm {b}')
+        remove(b)
 
 
 def clean_binary_file(file):
