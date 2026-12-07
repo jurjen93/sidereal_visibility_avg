@@ -1,11 +1,3 @@
-"""
-Baseline-dependent averaging (BDA) in time
-
-The output MS is built on a base time grid (time_range, spacing dt) that is fine enough for the longest baselines.
-Every baseline b gets an integer averaging factor f_b: base time slot i of baseline b falls in output window i // f_b.
-Without BDA all factors are 1 and the layout is the regular grid row = time_idx * n_bl + baseline.
-"""
-
 import numpy as np
 
 from .smearing import time_resolution
@@ -68,7 +60,9 @@ def bda_factors(lengths, dt, max_freq=None, resolution=None, fov_diam=None, max_
 
 class OutputLayout:
     """
-    Row layout of the output MS
+    Row layout of the output MS: base time grid (time_range, spacing dt), and per baseline b an integer averaging
+    factor f_b, such that base time slot i of baseline b falls in output window i // f_b.
+    Without BDA all factors are 1 and the layout is the regular grid row = time_idx * n_bl + baseline.
 
     :param:
         - time_range: base time grid (slot centres)

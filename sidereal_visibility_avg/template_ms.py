@@ -81,7 +81,9 @@ class Template:
         with table(self.ref_table.getkeyword('SPECTRAL_WINDOW'), ack=False) as tnew_spw_tmp:
             newdesc = tnew_spw_tmp.getdesc()
         for col in ['CHAN_WIDTH', 'CHAN_FREQ', 'RESOLUTION', 'EFFECTIVE_BW']:
+            newdesc[col]['ndim'] = 1  # can be variable in the input (frequency BDA)
             newdesc[col]['shape'] = np.array([self.channels.shape[-1]])
+            newdesc[col]['option'] = 5  # Direct | FixedShape
 
         with table(self.outname + '::SPECTRAL_WINDOW', newdesc, readonly=False, ack=False) as tnew_spw:
             tnew_spw.addrows(1)
@@ -238,6 +240,23 @@ class Template:
               f"it is moved to {self.final_outname} when finished")
         self.outname = work
 
+    def input_bda_factors(self, input_intervals, dt):
+        """
+        Time averaging factor per output baseline (on the output base time resolution dt) that is at least the
+        averaging interval of the (time BDA) input
+
+        :param:
+            - input_intervals: {(name1, name2): interval in seconds} (sorted names)
+            - dt: output base time resolution
+
+        :return: factors in the order of np.triu_indices(n_ant, k=1)
+        """
+
+        names = [sp[0] for sp in self.station_info]
+        ant1, ant2 = np.triu_indices(len(names), k=1)
+        intervals = np.array([input_intervals.get(tuple(sorted((names[i], names[j]))), 0.0) for i, j in zip(ant1, ant2)])
+        return np.maximum(np.ceil(intervals / dt - 1e-3), 1).astype(np.int64)
+
     def make_template(self, overwrite: bool = True, time_res: int = None, avg_factor: float = 1, dysco_bitrate: int = None,
                       skip_lofar_antenna_field: bool = False, write_uvw: bool = True,
                       bda: bool = False, resolution: float = None, fov_diam: float = None, bda_max_interval: float = None,
@@ -272,11 +291,14 @@ class Template:
         # Get data columns
         unique_stations, unique_channels, unique_lofar_stations = [], [], []
         min_t_lst, min_dt, dfreq_min, max_t_lst = None, None, None, None
+        input_intervals = {}  # time BDA input: maximum averaging interval per baseline (antenna names) over all MS
 
         # (results in order of mslist, so that the output station order is deterministic)
         with ProcessPoolExecutor(max_workers=min(len(self.mslist), self.ncpu)) as executor:
             for result in executor.map(process_ms, self.mslist):
-                stations, lofar_stations, channels, dfreq, dt, min_t, max_t = result
+                stations, lofar_stations, channels, dfreq, dt, min_t, max_t, bda_intervals = result
+                for key, interval in (bda_intervals or {}).items():
+                    input_intervals[key] = max(interval, input_intervals.get(key, 0.0))
 
                 if min_t_lst is None:
                     min_t_lst, min_dt, dfreq_min, max_t_lst = min_t, dt, dfreq, max_t
@@ -319,8 +341,18 @@ class Template:
                 print(f"BDA factors assuming time resolution {dt:.2f} s is optimal for the longest baseline ({lengths.max() / 1e3:.2f} km)")
             factors = bda_factors(lengths, dt, max_freq=np.max(self.channels), resolution=resolution,
                                   fov_diam=fov_diam, max_interval=bda_max_interval)
+        if input_intervals:
+            # Averaged input cannot be split again: every baseline keeps at least the averaging interval of the input
+            input_factors = self.input_bda_factors(input_intervals, dt)
+            n_more = int(np.sum(input_factors > (factors if factors is not None else 1)))
+            print(f"Input has baseline-dependent averaging in time: {n_more} baselines get the (longer) averaging "
+                  f"interval of the input (up to {input_factors.max() * dt:.2f} s)")
+            factors = input_factors if factors is None else np.maximum(factors, input_factors)
         self.layout = OutputLayout(time_range, dt, n_ant, factors)
         self.layout.summary(lengths)
+        if not self.layout.regular and dysco_bitrate is not None:
+            sys.exit("ERROR: the output has baseline-dependent averaging (from --bda or from the input), "
+                     "this cannot be combined with --dysco_bitrate")
 
         # BDA: make the mapping first, and only make output rows that receive data
         uvw = None
@@ -346,9 +378,11 @@ class Template:
             # Data description
             newdesc_data = self.ref_table.getdesc()
 
-            # Reshape
+            # Fixed shape (the input can have variable shapes, e.g. BDA data written by DP3)
             for col in ['DATA', 'FLAG', 'WEIGHT_SPECTRUM']:
+                newdesc_data[col]['ndim'] = 2
                 newdesc_data[col]['shape'] = np.array([self.chan_num, 4])
+                newdesc_data[col]['option'] = 5  # Direct | FixedShape
 
             # Defaults
             # DATA and WEIGHT_SPECTRUM in tiled storage managers (~1 MB tiles): fast table creation and bulk writes
@@ -404,6 +438,12 @@ class Template:
                     with table(tmp_ms+"::"+subtbl, ack=False, readonly=False) as tsub:
                         tsub.copy(self.outname + '/' + subtbl, deep=True)
                         tsub.flush(True)
+                    if subtbl == 'DATA_DESCRIPTION':
+                        # one spectral window in the output (the input can have several with frequency BDA)
+                        with table(self.outname + '/' + subtbl, ack=False, readonly=False) as tdd:
+                            if tdd.nrows() > 1:
+                                tdd.removerows(list(range(1, tdd.nrows())))
+                            tdd.putcell('SPECTRAL_WINDOW_ID', 0, 0)
                     print(f"Added {subtbl} ...")
                 except Exception as e:
                     print(f"Error processing '{subtbl}': {e}")

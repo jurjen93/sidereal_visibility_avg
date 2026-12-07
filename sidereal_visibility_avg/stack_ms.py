@@ -8,7 +8,7 @@ import gc
 
 from .utils.arrays_and_lists import find_closest_index_list, add_axis
 from .utils.mapping import read_mapping
-from .utils.ms_info import make_ant_pairs, get_data_arrays
+from .utils.ms_info import make_ant_pairs, get_data_arrays, channel_maps
 from .utils.printing import print_progress_bar
 from .utils.parallel import stack_chunk, finalize_chunk
 from .utils.reader import ChunkReader
@@ -96,8 +96,8 @@ class Stack:
             # Mapping of all input MS
             info = {}
             for ms in self.mslist:
-                with table(ms + '::SPECTRAL_WINDOW', ack=False) as f:
-                    freq_idxs = find_closest_index_list(f.getcol("CHAN_FREQ")[0], self.ref_freqs)
+                # (input with frequency BDA is expanded to its finest channel grid when reading, see utils/reader.py)
+                freq_idxs = find_closest_index_list(channel_maps(ms)[0], self.ref_freqs)
                 ref_rows, conjs = read_mapping(self.tmp_folder, ms)
                 with table(path.abspath(ms), ack=False) as t:
                     nrows = t.nrows()

@@ -46,9 +46,12 @@ def get_ms_content(ms):
         ]
         stations = list(zip(*antenna_cols))
 
-        # Read channel frequencies and calculate delta frequency
-        channels = F.getcol("CHAN_FREQ")[0]
+        # Read channel frequencies (finest grid if the input has frequency BDA) and calculate delta frequency
+        channels, maps = channel_maps(ms)
         dfreq = np.diff(channels)[0]  # Assuming uniform spacing
+        if maps is not None:
+            print(f'{ms} has baseline-dependent averaging in frequency: {len(maps)} spectral windows, '
+                  f'expanded to {len(channels)} channels')
 
         # Get unique and sorted times to calculate total time and delta time
         time = np.unique(T.getcol("TIME"))
@@ -58,6 +61,12 @@ def get_ms_content(ms):
         else:
             total_time_seconds = 0
             dt = 0
+
+        # Time BDA input: INTERVAL differs per baseline and window centres are not on a regular grid
+        bda_intervals = input_bda_intervals(T, A.getcol("NAME"))
+        if bda_intervals is not None:
+            dt = T.getcol("INTERVAL").min()  # base time resolution
+            print(f'{ms} has baseline-dependent averaging in time: intervals {dt:.2f}-{max(bda_intervals.values()):.2f} s')
 
         # Convert time to LST in one call
         time_lst = mjd_seconds_to_lst_seconds_single(time)
@@ -80,8 +89,74 @@ def get_ms_content(ms):
         'total_time_seconds': total_time_seconds,
         'dt': dt,
         'time_min_lst': time_min_lst,
-        'time_max_lst': time_max_lst
+        'time_max_lst': time_max_lst,
+        'bda_intervals': bda_intervals
     }
+
+
+def channel_maps(ms):
+    """
+    Channels of an MS, also with frequency BDA (DP3 writes one spectral window per number of channels, all covering the
+    same band). Data with frequency BDA is expanded to the finest channel grid: every input channel is copied to the
+    fine channels it covers, with its weight divided over them (total weight and weighted data are conserved).
+
+    :return:
+        - channels: channel frequencies (finest spectral window)
+        - maps: None for a single spectral window, otherwise {DATA_DESC_ID: (src, scale)}: fine channel j gets input
+                channel src[j] with weight factor scale[j]
+    """
+
+    with table(ms + '::SPECTRAL_WINDOW', ack=False) as F, table(ms + '::DATA_DESCRIPTION', ack=False) as D:
+        freqs = [np.asarray(F.getcell('CHAN_FREQ', i)) for i in range(F.nrows())]
+        widths = [np.abs(np.asarray(F.getcell('CHAN_WIDTH', i))) for i in range(F.nrows())]
+        dd_spw = D.getcol('SPECTRAL_WINDOW_ID')
+    if len(freqs) == 1:
+        return freqs[0], None
+
+    fine = int(np.argmax([len(f) for f in freqs]))
+    fine_freq, fine_width = freqs[fine], widths[fine]
+    if not np.allclose(fine_width, fine_width[0], rtol=1e-6):
+        exit(f"ERROR: {ms} has multiple spectral windows, but none with a regular channel grid")
+    band = (fine_freq[0] - fine_width[0] / 2, fine_freq[-1] + fine_width[-1] / 2)
+
+    maps = {}
+    for dd, spw in enumerate(dd_spw):
+        f, w = freqs[spw], widths[spw]
+        if abs(f[0] - w[0] / 2 - band[0]) > fine_width[0] / 2 or abs(f[-1] + w[-1] / 2 - band[1]) > fine_width[0] / 2:
+            exit(f"ERROR: {ms} has multiple spectral windows with different bands (only frequency BDA is supported)")
+        src = np.clip(np.searchsorted(f + w / 2, fine_freq, side='right'), 0, len(f) - 1)  # input channel covering fine channel
+        count = np.bincount(src, minlength=len(f))
+        if np.any(count == 0):
+            exit(f"ERROR: {ms}: spectral window {spw} has channels narrower than the finest channel grid")
+        maps[dd] = (src.astype(np.int64), (1.0 / count[src]).astype(np.float32))
+    return fine_freq, maps
+
+
+def input_bda_intervals(T, names):
+    """
+    Averaging interval per baseline of an MS with baseline-dependent averaging in time
+
+    :param:
+        - T: main table
+        - names: antenna names
+
+    :return: None if INTERVAL is the same for all rows, otherwise {(name1, name2): maximum INTERVAL} (names sorted)
+    """
+
+    interval = T.getcol("INTERVAL")
+    if len(interval) == 0 or interval.max() <= 1.001 * interval.min():
+        return None
+    n = len(names)
+    key = T.getcol("ANTENNA1").astype(np.int64) * n + T.getcol("ANTENNA2")
+    keys, inverse = np.unique(key, return_inverse=True)
+    max_interval = np.zeros(len(keys))
+    np.maximum.at(max_interval, inverse, interval)
+    out = {}
+    for k, v in zip(keys, max_interval):
+        a1, a2 = names[k // n], names[k % n]
+        if a1 != a2:
+            out[tuple(sorted((a1, a2)))] = float(v)
+    return out
 
 
 def get_station_id(ms):
@@ -230,5 +305,5 @@ def process_ms(ms):
     """Process MS content in parallel (using separate processes)"""
 
     mscontent = get_ms_content(ms)
-    stations, lofar_stations, channels, dfreq, total_time_seconds, dt, min_t, max_t = mscontent.values()
-    return stations, lofar_stations, channels, dfreq, dt, min_t, max_t
+    stations, lofar_stations, channels, dfreq, total_time_seconds, dt, min_t, max_t, bda_intervals = mscontent.values()
+    return stations, lofar_stations, channels, dfreq, dt, min_t, max_t, bda_intervals

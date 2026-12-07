@@ -25,6 +25,7 @@ sys.stderr = sys.stdout
 from .utils.clean import clean_binary_files, clean_mapping_files
 from .utils.file_handling import check_folder_exists
 from .utils.smearing import time_resolution
+from .utils.smearing_estimate import smearing_report
 from .utils.history import insert_history, parse_input_args
 from .stack_ms import Stack
 from .template_ms import Template
@@ -42,26 +43,17 @@ def parse_args():
     parser.add_argument('--resolution', type=float, help='Desired spatial resolution (if given, you also have to give --fov_diam).')
     parser.add_argument('--fov_diam', type=float, help='Desired field of view diameter in degrees. This is used to calculate the optimal time resolution.')
     parser.add_argument('--bda', action='store_true',
-                        help='Baseline-dependent averaging (BDA; time only): shorter baselines are averaged over longer intervals, '
-                             'and output rows without data. With --resolution and --fov_diam, the averaging factor '
-                             'per baseline follows from the time smearing limit (Bridle & Schwab 1999) at that resolution and field of view. '
-                             'Without them, the output time resolution is assumed to be optimal for the longest baseline, and a '
-                             'baseline of length B is averaged B_max/B times longer. The output MS has an irregular time grid with gaps, '
-                             'which is fine for WSClean, but not for tools that require a regular grid (e.g. DP3).')
-    parser.add_argument('--bda_max_interval', type=float, default=None,
-                        help='Maximum averaging interval in seconds for --bda (default: no limit, so the shortest baselines '
-                             'can be averaged over the full observation).')
-    parser.add_argument('--dysco_bitrate', type=int, help='Dysco compression data bitrate.', default=None)
-    parser.add_argument('--low_memory', action='store_true', help='Limit RAM usage during stacking: the output is stacked in smaller blocks of output rows '
-                             '(input rows are read per block, so this can be slower).')
+                        help='Baseline-dependent averaging in time. Uses --resolution and --fov_diam if given, '
+                             'otherwise assumes the time resolution is optimal for the longest baseline. Output works with WSClean, not DP3.')
+    parser.add_argument('--bda_max_interval', type=float, default=None, help='Maximum BDA averaging interval in seconds (default: no limit).')
+    parser.add_argument('--dysco_bitrate', type=int, help='Dysco compression data bitrate (not with BDA).', default=None)
+    parser.add_argument('--low_memory', action='store_true', help='Use less RAM during stacking (can be slower).')
     parser.add_argument('--chunk_memory', type=float, help='Factor to reduce total available RAM, resulting in smaller chunks. For example required when running on a cluster '
                                                            'where psutil.virtual_memory() returns RAM on entire node while running a job with just a few cores.', default=1.)
     parser.add_argument('--make_only_template', action='store_true', help='Stop after making empty template.')
     parser.add_argument('--keep_mapping', action='store_true', help='Do not remove mapping files (useful for debugging).')
-    parser.add_argument('--tmp', type=str, help='Temporary storage folder for the mapping files (about 5 bytes per input row; '
-                                                'during the mapping temporarily 16 bytes more if the UV coordinates do not fit in RAM).', default='.')
-    parser.add_argument('--use_tmp_for_ms', action='store_true', help='Make the output MS in --tmp and move it to --msout at the end. '
-                                            'Useful when --tmp is a fast local disk and --msout is on a slow (network) file system.')
+    parser.add_argument('--tmp', type=str, help='Temporary storage directory.', default='.')
+    parser.add_argument('--use_tmp_for_ms', action='store_true', help='Make the output MS in --tmp (e.g. fast local disk) and move it to --msout at the end.')
     parser.add_argument('--ncpu', type=int, help='Maximum number of cpus (default is maximum available).', default=None)
     parser.add_argument('--logfile', type=str, default='sva_log.txt', help='Path to the log file.')
     parser.add_argument('--skip_lofar_antenna_field', action='store_true', help='Skip putting LOFAR_ANTENNA_FIELD table in output SVA dataset. '
@@ -131,6 +123,16 @@ def main():
         s.stack_all(low_memory=args.low_memory)
         elapsed_time = time() - start_time
         print(f"Elapsed time for stacking: {elapsed_time} seconds")
+
+        # Expected time, bandwidth and stacking smearing (needs the mapping files)
+        out_base = path.normpath(args.msout)
+        plot = (out_base[:-3] if out_base.endswith('.ms') else out_base) + '_smearing.png'
+        try:
+            makedirs(path.dirname(path.abspath(plot)), exist_ok=True)
+            smearing_report(args.msin, work_ms, args.tmp, plot=plot,
+                            max_distance=args.fov_diam if args.fov_diam is not None else 1.25)
+        except Exception as e:
+            print(f"WARNING: could not estimate the smearing ({e})")
 
     # Clean up mapping files
     if not args.keep_mapping:

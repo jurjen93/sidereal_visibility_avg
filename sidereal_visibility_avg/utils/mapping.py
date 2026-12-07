@@ -9,6 +9,8 @@ from scipy.spatial import cKDTree
 
 from .lst import mjd_seconds_to_lst_seconds
 from .bda import OutputLayout
+from .ms_info import channel_maps
+from .reader import read_rows
 
 REF_ROW_FILE = 'ref_row.npy'
 CONJ_FILE = 'conj.npy'
@@ -244,13 +246,16 @@ class Mapping:
         """
 
         n_drop = 0
+        channels, maps = channel_maps(ms)
+        nchan = len(channels)
         with table(ms, ack=False) as t:
-            nchan = t.getcell('WEIGHT_SPECTRUM', 0).shape[0] if t.nrows() else 1
             chunk = max(1000, 2**28 // (nchan * 4 * 4))  # ~256 MB of weights per read
+            weights = np.empty((min(chunk, t.nrows()), nchan, 4), dtype=np.float32)
             for start in range(0, t.nrows(), chunk):
                 nrow = min(chunk, t.nrows() - start)
                 r = np.array(ref_rows[start:start + nrow])
-                no_weight = ~(t.getcol('WEIGHT_SPECTRUM', startrow=start, nrow=nrow) > 0).any(axis=(1, 2))
+                read_rows(t, ['WEIGHT_SPECTRUM'], start, nrow, {'WEIGHT_SPECTRUM': weights[:nrow]}, maps)
+                no_weight = ~(weights[:nrow] > 0).any(axis=(1, 2))
                 drop = no_weight & (r >= 0)
                 if drop.any():
                     r[drop] = -1
