@@ -5,6 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sidereal_visibility_avg"
 version = "4.0.0"
+readme = "README.md"
 dependencies = [
     "python-casacore",
     "numpy",
