@@ -7,10 +7,10 @@ Install with ```pip install sidereal-visibility-avg```
 
 ### Basic examples
 
-Without additional flags: 
+Without additional flags: \
 ```sva --msout <MS_OUTPUT_NAME> *.ms```
 
-With baseline-dependent averaging (BDA) in time, for a given resolution (arcsec) and field of view (deg):
+With baseline-dependent averaging (BDA) in time, for a given resolution (arcsec) and field of view (deg):\
 ```sva --msout <MS_OUTPUT_NAME> --bda --resolution 0.3 --fov_diam 0.3 *.ms```
 
 ### What the code does
